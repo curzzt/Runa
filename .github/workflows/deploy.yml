@@ -115,6 +115,7 @@ jobs:
           docker build -f Dockerfile.backend -t runa-backend:latest .
 
           echo "[3/4] Recreating runa-backend container..."
+          mkdir -p "${DEPLOY_PATH}/browser-profiles"
           docker stop runa-backend >/dev/null 2>&1 || true
           docker rm runa-backend >/dev/null 2>&1 || true
           docker run -d \
@@ -122,6 +123,7 @@ jobs:
             --restart unless-stopped \
             --network host \
             --env-file "${DEPLOY_PATH}/backend.env" \
+            -v "${DEPLOY_PATH}/browser-profiles:/root/.runa/profiles" \
             runa-backend:latest
 
           echo "[4/4] Waiting for health endpoint..."
