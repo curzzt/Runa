@@ -94,6 +94,18 @@ jobs:
           set -euo pipefail
           cd "${DEPLOY_PATH}"
 
+          exec 9>/tmp/runa-deploy.lock
+          flock -w 900 9
+
+          # Wait politely if a manual Dockerfile.backend build is already warming the cache
+          for _ in $(seq 1 90); do
+            if ! pgrep -f "Dockerfile\.backend" >/dev/null 2>&1; then
+              break
+            fi
+            echo "Waiting for existing Dockerfile.backend build to finish..."
+            sleep 5
+          done
+
           echo "[1/4] Tagging current image as rollback backup..."
           if docker image inspect runa-backend:latest >/dev/null 2>&1; then
             docker tag runa-backend:latest runa-backend:rollback
