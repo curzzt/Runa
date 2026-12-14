@@ -1,32 +1,21 @@
-# React + TypeScript + Vite
+# Runa Web OS — Frontend Workspace
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+`React 19` + `TypeScript` + `Vite 8` + **Pure Vanilla CSS** 双模态工作台（「微信协同终端 WeChat Companion」+「Runa OS 控制平面」）。
 
-Currently, two official plugins are available:
+## 本地开发与构建
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```bash
+# 安装依赖
+npm install
 
-## React Compiler
+# 启动开发服务 (默认监听 0.0.0.0:5173，自动代理 /api 与 /ws 至后端 127.0.0.1:8000)
+npm run dev
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+# 执行静态规则检查 (oxlint)
+npm run lint
 
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+# 执行 TypeScript 严格类型校验与生产构建
+npm run build
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+完整视觉令牌、响应式断点与自动化测试 DOM `#id` 契约请参阅 [`../docs/04-DESIGN-SYSTEM.md`](../docs/04-DESIGN-SYSTEM.md)。
