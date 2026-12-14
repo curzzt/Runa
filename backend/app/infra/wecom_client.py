@@ -432,6 +432,99 @@ class WeComClient:
             "wecom_response": res,
         }
 
+    async def upload_temp_image(self, image_path: str | Any) -> str | None:
+        """Upload a rendered PNG card as WeCom temporary image media -> media_id."""
+        from pathlib import Path
+
+        path = Path(image_path)
+        if not path.is_file():
+            return None
+        token = await self.get_access_token()
+        with path.open("rb") as f:
+            raw_bytes = f.read()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{WECOM_API_BASE}/media/upload",
+                params={"access_token": token, "type": "image"},
+                files={"media": (path.name, raw_bytes, "image/png")},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        if int(data.get("errcode", 0)) == 0 and data.get("media_id"):
+            return str(data["media_id"])
+        logger.warning("WeCom media/upload failed: %s", data)
+        return None
+
+    async def send_image(self, media_id: str, *, to_user: str | None = None) -> dict[str, Any]:
+        """Push an image message (rendered high-DPI Runa card PNG) to WeCom -> Personal WeChat."""
+        c = self._cfg()
+        if not self.is_push_configured:
+            return {"sent": False, "reason": "wecom_not_configured"}
+        target = (to_user or c.wecom_default_to_user or "").strip()
+        if not target:
+            return {"sent": False, "reason": "no_target_user"}
+        try:
+            agent_id = int(c.wecom_agent_id)
+        except (TypeError, ValueError):
+            return {"sent": False, "reason": "invalid_agent_id"}
+        res = await self._post_message(
+            {
+                "touser": target,
+                "msgtype": "image",
+                "agentid": agent_id,
+                "image": {"media_id": media_id},
+                "safe": 0,
+            }
+        )
+        return {
+            "sent": int(res.get("errcode", -1)) == 0,
+            "to_user": target,
+            "wecom_response": res,
+        }
+
+    async def send_news(
+        self,
+        *,
+        title: str,
+        description: str,
+        url: str,
+        picurl: str,
+        to_user: str | None = None,
+    ) -> dict[str, Any]:
+        """Push a WeCom graphic news card with cover image + clickable deep link."""
+        c = self._cfg()
+        if not self.is_push_configured:
+            return {"sent": False, "reason": "wecom_not_configured"}
+        target = (to_user or c.wecom_default_to_user or "").strip()
+        if not target:
+            return {"sent": False, "reason": "no_target_user"}
+        try:
+            agent_id = int(c.wecom_agent_id)
+        except (TypeError, ValueError):
+            return {"sent": False, "reason": "invalid_agent_id"}
+        res = await self._post_message(
+            {
+                "touser": target,
+                "msgtype": "news",
+                "agentid": agent_id,
+                "news": {
+                    "articles": [
+                        {
+                            "title": title[:128],
+                            "description": description[:512],
+                            "url": url,
+                            "picurl": picurl,
+                        }
+                    ]
+                },
+            }
+        )
+        return {
+            "sent": int(res.get("errcode", -1)) == 0,
+            "to_user": target,
+            "wecom_response": res,
+        }
+
     async def push_runa_outbound_message(
         self,
         *,
@@ -440,7 +533,13 @@ class WeComClient:
         card_payload: dict[str, Any] | None = None,
         to_user: str | None = None,
     ) -> dict[str, Any]:
-        """Format and push a Runa outbound message/card to WeCom -> Personal WeChat."""
+        """Format and push a Runa outbound message/card to WeCom -> Personal WeChat.
+
+        Strategy for best personal WeChat experience:
+        1. Structured cards -> render 2x Retina visual card PNG and push as native WeChat image;
+        2. Follow with a clickable native WeCom `textcard` (when public URL configured) or crisp
+           <=8-line mobile summary so the user never sees a wall of text.
+        """
         if not self.is_push_configured:
             return {"sent": False, "reason": "wecom_not_configured"}
 
@@ -449,33 +548,59 @@ class WeComClient:
         if not target:
             return {"sent": False, "reason": "no_target_user"}
 
-        # Skip noisy initial ack if desired, or keep concise
-        extra_lines: list[str] = []
-        if msg_type == "APPROVAL_CARD":
-            apr_id = payload.get("approval_id", "")
-            extra_lines.append(
-                f"👉 直接回复「同意 {apr_id}」或「同意」确认锁单，回复「拒绝」取消。"
-            )
-        elif msg_type == "HUMAN_TAKEOVER_CARD":
-            checkout_urls = payload.get("checkout_urls") or []
-            for item in checkout_urls:
-                if isinstance(item, dict) and item.get("url"):
-                    extra_lines.append(f"🔗 {item.get('title', item.get('platform', '下单链接'))}：{item['url']}")
-            if payload.get("takeover_type") == "REAL_PAYMENT_HANDOFF":
-                extra_lines.append("👉 完成官方页面确认/支付后，请回复「已支付确认」或前往控制台登记真实订单号。")
-            else:
-                extra_lines.append("👉 刷新节点登录后回复「恢复重试」，或回复「改用公开价继续」。")
+        from app.infra.card_renderer import render_card_png
+        from app.infra.wechat_formatter import (
+            build_wecom_textcard_spec,
+            format_compact_wechat_card,
+        )
 
-        full_text = content.strip()
-        if extra_lines:
-            full_text = f"{full_text}\n\n" + "\n".join(extra_lines)
+        is_rich_card = msg_type in (
+            "QUOTE_CARD",
+            "APPROVAL_CARD",
+            "ORDER_RECEIPT_CARD",
+            "HUMAN_TAKEOVER_CARD",
+            "ALERT_CARD",
+        )
 
         try:
-            # If there is a primary clickable checkout URL and public console URL, also allow text push
-            return await self.send_text(full_text, to_user=target)
+            image_sent = False
+            if is_rich_card:
+                rendered = await render_card_png(msg_type=msg_type, card_payload=payload)
+                if rendered is not None:
+                    _, png_path = rendered
+                    media_id = await self.upload_temp_image(png_path)
+                    if media_id:
+                        img_res = await self.send_image(media_id, to_user=target)
+                        image_sent = bool(img_res.get("sent"))
+
+                tc = build_wecom_textcard_spec(
+                    msg_type=msg_type,
+                    fallback_content=content,
+                    card_payload=payload,
+                    task_id=payload.get("task_id"),
+                )
+                if tc is not None:
+                    tc_res = await self.send_textcard(
+                        title=tc["title"],
+                        description=tc["description"],
+                        url=tc["url"],
+                        btn_txt=tc["btntxt"],
+                        to_user=target,
+                    )
+                    return {**tc_res, "image_sent": image_sent, "format": "image+textcard" if image_sent else "textcard"}
+
+            compact_text = format_compact_wechat_card(
+                msg_type=msg_type,
+                fallback_content=content,
+                card_payload=payload,
+                task_id=payload.get("task_id"),
+            )
+            txt_res = await self.send_text(compact_text, to_user=target)
+            return {**txt_res, "image_sent": image_sent, "format": "image+compact_text" if image_sent else "compact_text"}
         except Exception as exc:
             logger.warning("WeCom outbound push failed: %s", exc)
             return {"sent": False, "error": str(exc)}
 
 
 wecom_client = WeComClient()
+

@@ -117,6 +117,12 @@ class Settings(BaseSettings):
     runa_static_dir: str = Field(
         default="", alias="RUNA_STATIC_DIR"
     )
+    runa_public_base_url: str = Field(
+        default="", alias="RUNA_PUBLIC_BASE_URL"
+    )
+    wechat_card_images_enabled: bool = Field(
+        default=True, alias="WECHAT_CARD_IMAGES_ENABLED"
+    )
 
 
 def _mask_secret(raw: str | None) -> str | None:

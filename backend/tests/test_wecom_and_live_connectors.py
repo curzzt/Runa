@@ -436,3 +436,78 @@ async def test_live_mode_real_quotes_and_official_checkout_handoff_no_fake_order
         )
         assert r_fin.status_code == 200
         assert r_fin.json()["status"] == "SUCCEEDED"
+
+
+async def test_wechat_compact_formatter_textcard_and_png_renderer(live_client: AsyncClient) -> None:
+    from app.infra.card_renderer import build_card_html, render_card_png
+    from app.infra.wechat_formatter import build_wecom_textcard_spec, format_compact_wechat_card
+
+    quote_card = {
+        "task_id": "tsk_demo_99",
+        "origin": "杭州",
+        "destination": "成都",
+        "recommended_total_cny": 3460.0,
+        "member_savings_cny": 210.0,
+        "budget_limit_cny": 4000.0,
+        "recommended_items": [
+            {"id": "q1", "platform": "ctrip", "title": "川航 3U8926 杭州→成都", "final_price": 1560.0},
+            {"id": "q2", "platform": "atour", "title": "春熙路亚朵S酒店 2晚含双早", "final_price": 760.0},
+        ],
+        "weather_info": {"summary": "成都实时天气：晴朗，15°C"},
+        "uncovered_sources": [],
+    }
+    apr_card = {"approval_id": "apr_demo_99", "amount_cny": 3460.0}
+
+    old_base = settings.runa_public_base_url
+    settings.runa_public_base_url = "http://47.96.163.206/runa"
+    try:
+        compact = format_compact_wechat_card(
+            msg_type="QUOTE_CARD",
+            fallback_content="fallback",
+            card_payload=quote_card,
+            task_id="tsk_demo_99",
+            approval_payload=apr_card,
+        )
+        assert "杭州 ↔ 成都" in compact
+        assert "¥3,460" in compact
+        assert "回复「同意」" in compact
+        assert "http://47.96.163.206/runa/?task=tsk_demo_99&tab=quotes" in compact
+        assert len(compact.splitlines()) <= 11
+
+        tc = build_wecom_textcard_spec(
+            msg_type="QUOTE_CARD",
+            fallback_content="fallback",
+            card_payload=quote_card,
+            task_id="tsk_demo_99",
+        )
+        assert tc is not None
+        assert tc["url"].startswith("http://47.96.163.206/runa/?task=tsk_demo_99")
+        assert '<div class="highlight">' in tc["description"]
+
+        html_out = build_card_html(
+            msg_type="QUOTE_CARD",
+            card_payload=quote_card,
+            approval_payload=apr_card,
+        )
+        assert "亚朵官方" in html_out
+        assert "¥3,460" in html_out
+
+        # Invalid card ID rejected cleanly
+        r_bad = await live_client.get("/api/v1/wechat/cards/..evil.png")
+        assert r_bad.status_code in (400, 404)
+
+        # Real PNG render & serve test (if Chromium binary installed in test env)
+        rendered = await render_card_png(
+            msg_type="QUOTE_CARD",
+            card_payload=quote_card,
+            approval_payload=apr_card,
+        )
+        if rendered is not None:
+            card_id, png_path = rendered
+            assert png_path.is_file() and png_path.stat().st_size > 2000
+            r_img = await live_client.get(f"/api/v1/wechat/cards/{card_id}.png")
+            assert r_img.status_code == 200
+            assert r_img.headers["content-type"] == "image/png"
+    finally:
+        settings.runa_public_base_url = old_base
+

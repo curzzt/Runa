@@ -44,9 +44,22 @@ const ACTIVE_TRANSITIONAL_STATES = new Set([
   'RECONCILING',
 ])
 
+const VALID_TABS = new Set<WorkspaceTab>(['tasks', 'quotes', 'sentinel', 'nodes', 'skills'])
+
+function readInitialDeepLink(): { taskId: string | null; tab: WorkspaceTab } {
+  if (typeof window === 'undefined') return { taskId: null, tab: 'tasks' }
+  const params = new URLSearchParams(window.location.search)
+  const rawTab = (params.get('tab') || '').toLowerCase() as WorkspaceTab
+  const tab: WorkspaceTab = VALID_TABS.has(rawTab) ? rawTab : 'tasks'
+  const taskId = params.get('task')?.trim() || null
+  return { taskId, tab }
+}
+
 export function App() {
+  const initialDeepLink = useMemo(() => readInitialDeepLink(), [])
+
   // Layout & navigation state
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('tasks')
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialDeepLink.tab)
   const [wechatCollapsed, setWechatCollapsed] = useState(false)
   const [mobileSurface, setMobileSurface] = useState<'wechat' | 'os'>('os')
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('openclaw')
@@ -59,7 +72,7 @@ export function App() {
   const [pairing, setPairing] = useState<WeChatPairingStatus | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [tasks, setTasks] = useState<TaskSummary[]>([])
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(initialDeepLink.taskId)
   const [selectedTaskDetail, setSelectedTaskDetail] = useState<TaskDetail | null>(null)
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [quotesBundle, setQuotesBundle] = useState<QuotesBundle>({
@@ -95,7 +108,7 @@ export function App() {
     useState<InjectionScanResult | null>(null)
   const [toasts, setToasts] = useState<ToastMessage[]>([])
 
-  const selectedTaskIdRef = useRef<string | null>(null)
+  const selectedTaskIdRef = useRef<string | null>(initialDeepLink.taskId)
   useEffect(() => {
     selectedTaskIdRef.current = selectedTaskId
   }, [selectedTaskId])

@@ -391,17 +391,44 @@ async def openclaw_weixin_webhook(
         m for m in outbound_msgs if ack_msg is None or m.id != ack_msg.id
     ]
     chosen_msgs = non_ack_msgs if non_ack_msgs else outbound_msgs
-    reply_segments = [m.content.strip() for m in chosen_msgs if m.content and m.content.strip()]
-    if task.status == "WAITING_APPROVAL":
-        reply_segments.append(
-            "👉 请在微信直接回复「同意」批准锁单，或回复「拒绝」取消本次预订（您也可在 Runa 控制平面查看比价矩阵与审计详情）。"
+
+    # Merge QUOTE_CARD + APPROVAL_CARD into one crisp, mobile-scannable summary + render PNG card
+    from app.infra.card_renderer import render_card_png
+    from app.infra.wechat_formatter import (
+        build_card_image_url,
+        build_web_deep_link,
+        format_compact_wechat_card,
+    )
+
+    quote_msg = next((m for m in chosen_msgs if m.msg_type == "QUOTE_CARD"), None)
+    apr_msg = next((m for m in chosen_msgs if m.msg_type == "APPROVAL_CARD"), None)
+    primary_msg = quote_msg or (chosen_msgs[-1] if chosen_msgs else None)
+
+    card_image_id: str | None = None
+    card_image_url: str | None = None
+    if primary_msg is not None:
+        reply_text = format_compact_wechat_card(
+            msg_type=primary_msg.msg_type,
+            fallback_content=primary_msg.content,
+            card_payload=primary_msg.structured_card_json,
+            task_id=task.id,
+            approval_payload=apr_msg.structured_card_json if (quote_msg and apr_msg) else None,
         )
-    elif task.status == "WAITING_HUMAN":
-        reply_segments.append(
-            "👉 您可以回复「恢复重试」继续执行，或回复「改用公开价继续」降级查询公开报价。"
+        rendered = await render_card_png(
+            msg_type=primary_msg.msg_type,
+            card_payload=primary_msg.structured_card_json,
+            approval_payload=apr_msg.structured_card_json if (quote_msg and apr_msg) else None,
         )
-    reply_text = _purify_wechat_reply_text(
-        "\n\n".join(reply_segments) if reply_segments else f"任务已受理：{task.title}"
+        if rendered is not None:
+            card_image_id, _ = rendered
+            card_image_url = build_card_image_url(card_image_id)
+    else:
+        reply_text = _purify_wechat_reply_text(f"任务已受理：{task.title}")
+
+    deep_link = build_web_deep_link(
+        task_id=task.id,
+        tab="quotes" if quote_msg else "tasks",
+        approval_id=(apr_msg.related_approval_id if apr_msg else None),
     )
 
     return {
@@ -410,7 +437,25 @@ async def openclaw_weixin_webhook(
         "task_id": task.id,
         "task_status": task.status,
         "reply_text": reply_text,
+        "card_image_id": card_image_id,
+        "card_image_url": card_image_url,
+        "deep_link_url": deep_link,
     }
+
+
+@router.get("/cards/{card_id}.png")
+async def get_rendered_wechat_card_png(card_id: str) -> Any:
+    """Serve rendered 2x Retina mobile visual card PNG for WeChat / WeCom display."""
+    import re
+    from fastapi.responses import FileResponse
+    from app.infra.card_renderer import CARD_STORAGE_DIR
+
+    if not re.match(r"^crd_[A-Za-z0-9_]+$", card_id):
+        raise RunaAPIError(status_code=400, code="INVALID_CARD_ID", message="非法的卡片标识")
+    png_path = CARD_STORAGE_DIR / f"{card_id}.png"
+    if not png_path.is_file():
+        raise RunaAPIError(status_code=404, code="CARD_NOT_FOUND", message="卡片图片已过期或不存在")
+    return FileResponse(str(png_path), media_type="image/png")
 
 
 @router.get("/pairing")
