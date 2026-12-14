@@ -1,0 +1,29 @@
+{
+  "name": "Runa Personal AI OS",
+  "short_name": "Runa",
+  "description": "面向微信与中国生态的个人通用执行 AI Agent 运行时与安全控制平面",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#161B22",
+  "theme_color": "#161B22",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/runa-app-icon-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,5 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect x="2" y="2" width="28" height="28" rx="7" fill="#1A1F29" />
-  <path d="M10 9.5H17.5C20.2614 9.5 22.5 11.7386 22.5 14.5C22.5 16.8292 20.907 18.7867 18.75 19.3414L22.5 23.5H18.9L15.45 19.5H13V23.5H10V9.5ZM13 12.3V16.7H17.3C18.515 16.7 19.5 15.715 19.5 14.5C19.5 13.285 18.515 12.3 17.3 12.3H13Z" fill="#F9F8F5" />
-  <circle cx="24" cy="8" r="3" fill="#15846D" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="slate-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252C36" />
+      <stop offset="55%" stop-color="#191E26" />
+      <stop offset="100%" stop-color="#12161C" />
+    </linearGradient>
+    <linearGradient id="gold-main" x1="16" y1="10" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0D19E" />
+      <stop offset="45%" stop-color="#CFA063" />
+      <stop offset="100%" stop-color="#9A6B34" />
+    </linearGradient>
+    <linearGradient id="gold-highlight" x1="18" y1="12" x2="44" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAE3BA" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#B68346" stop-opacity="0.2" />
+    </linearGradient>
+    <linearGradient id="jade-gem" x1="27" y1="29" x2="33" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2ED1A8" />
+      <stop offset="55%" stop-color="#15846D" />
+      <stop offset="100%" stop-color="#0B4F40" />
+    </linearGradient>
+  </defs>
+
+  <!-- Volcanic Slate Squircle Base -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#slate-bg)" />
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="1" />
+
+  <!-- Subtle Debossed Astrolabe Geometry -->
+  <circle cx="32" cy="32" r="23.5" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="0.9" />
+  <circle cx="32" cy="32" r="18" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="0.75" />
+  <path d="M32 8.5V55.5M8.5 32H55.5" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="0.75" />
+
+  <!-- Bindrune: Raido (ᚱ, Guided Execution) -->
+  <path
+    d="M19.5 52V12.5L36.2 22.8L20.5 32.5L41.8 50.8"
+    stroke="url(#gold-main)"
+    stroke-width="5.2"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+  <path
+    d="M19.5 52V12.5L36.2 22.8L20.5 32.5L41.8 50.8"
+    stroke="url(#gold-highlight)"
+    stroke-width="1.2"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+
+  <!-- Bindrune: Kenaz (ᚲ, Torch of Wisdom) -->
+  <path
+    d="M46.8 22.4L34.8 32.5L46.8 43.2"
+    stroke="url(#gold-main)"
+    stroke-width="5.2"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+  <path
+    d="M46.8 22.4L34.8 32.5L46.8 43.2"
+    stroke="url(#gold-highlight)"
+    stroke-width="1.2"
+    stroke-linecap="square"
+    stroke-linejoin="miter"
+  />
+
+  <!-- Central Jade Wisdom & Verification Gem -->
+  <path d="M29.8 28.4L33.9 32.5L29.8 36.6L25.7 32.5Z" fill="#CFA063" />
+  <path d="M29.8 29.6L32.7 32.5L29.8 35.4L26.9 32.5Z" fill="url(#jade-gem)" />
+  <path d="M29.8 29.6L32.7 32.5L29.8 32.5Z" fill="#7CF2D2" fill-opacity="0.45" />
 </svg>

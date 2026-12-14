@@ -115,7 +115,14 @@ export function TopPostureBar({
       <header className="os-posture-topbar">
         <div className="os-brand-cluster">
           <h1 className="os-brand-wordmark">
-            <span className="os-brand-seal" aria-hidden="true" />
+            <img
+              className="os-brand-seal"
+              src={`${import.meta.env.BASE_URL}icons/icon-squircle-192.png`}
+              alt=""
+              width={24}
+              height={24}
+              aria-hidden="true"
+            />
             <span>Runa 智行中枢</span>
           </h1>
           <span className="os-brand-subtitle">
