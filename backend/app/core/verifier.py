@@ -109,11 +109,14 @@ def verify_and_optimize_quotes(
 
     public_total = sum(
         (
-            ((q.listed_price or Decimal("0.00")) + (q.taxes_and_fees or Decimal("0.00")))
-            if q.listed_price is not None
-            else (q.final_price or Decimal("0.00"))
-        )
-        for q in recommended
+            (
+                ((q.listed_price or Decimal("0.00")) + (q.taxes_and_fees or Decimal("0.00")))
+                if q.listed_price is not None
+                else (q.final_price or Decimal("0.00"))
+            )
+            for q in recommended
+        ),
+        Decimal("0.00"),
     ).quantize(Decimal("0.01"))
 
     member_savings = max(Decimal("0.00"), public_total - total_cny).quantize(Decimal("0.01"))
