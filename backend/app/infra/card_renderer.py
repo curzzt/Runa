@@ -387,7 +387,7 @@ async def render_card_png(
                 )
                 try:
                     page = await browser.new_page(
-                        viewport={"width": 420, "height": 640},
+                        viewport={"width": 420, "height": 120},
                         device_scale_factor=2,
                     )
                     await page.set_content(html_doc, wait_until="load", timeout=5000)
