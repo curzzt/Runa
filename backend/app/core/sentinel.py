@@ -27,6 +27,7 @@ from app.utils import (
 
 REGISTERED_TOOLS: dict[str, str] = {
     "planner.travel_dag": "L0_READ_PUBLIC",
+    "planner.llm_assistant": "L0_READ_PUBLIC",
     "probe.weather_and_plan": "L0_READ_PUBLIC",
     "probe.web_scraper": "L0_READ_PUBLIC",
     "sentinel.scan_indirect_injection": "L0_READ_PUBLIC",

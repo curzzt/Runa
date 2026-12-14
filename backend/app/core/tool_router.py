@@ -19,6 +19,7 @@ class ToolRouteDecision:
 
 _TOOL_TIER_MAP: dict[str, tuple[str, str | None]] = {
     "planner.travel_dag": ("INTERNAL", None),
+    "planner.llm_assistant": ("TIER1_API", None),
     "probe.weather_and_plan": ("TIER1_API", None),
     "probe.web_scraper": ("TIER1_API", "nde_runtime_playwright"),
     "sentinel.scan_indirect_injection": ("INTERNAL", None),

@@ -49,7 +49,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('tasks')
   const [wechatCollapsed, setWechatCollapsed] = useState(false)
   const [mobileSurface, setMobileSurface] = useState<'wechat' | 'os'>('os')
-  const [gatewayMode, setGatewayMode] = useState<GatewayMode>('sandbox')
+  const [gatewayMode, setGatewayMode] = useState<GatewayMode>('openclaw')
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false)
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false)
 
@@ -977,6 +977,14 @@ export function App() {
         pairing={pairing}
         onChangeGatewayMode={setGatewayMode}
         onPairingAction={handlePairingAction}
+        onRefreshPairing={async () => {
+          try {
+            const latest = await runaApi.getWeChatPairing()
+            setPairing(latest)
+          } catch {
+            // Keep existing pairing snapshot on transient network hiccup
+          }
+        }}
         onClose={() => setGatewayModalOpen(false)}
       />
 

@@ -12,6 +12,7 @@ interface WeChatGatewayModalProps {
   onPairingAction: (
     action: 'GENERATE_QR' | 'CONFIRM_PAIRING' | 'DISCONNECT',
   ) => Promise<void>
+  onRefreshPairing?: () => Promise<void>
   onClose: () => void
 }
 
@@ -21,12 +22,15 @@ export function WeChatGatewayModal({
   pairing,
   onChangeGatewayMode,
   onPairingAction,
+  onRefreshPairing,
   onClose,
 }: WeChatGatewayModalProps) {
   const [busy, setBusy] = useState(false)
-  const [wecomWebhookUrl, setWecomWebhookUrl] = useState(
-    'http://127.0.0.1:8000/api/v1/wechat/openclaw/webhook',
-  )
+  const [wecomWebhookUrl, setWecomWebhookUrl] = useState(() => {
+    const origin =
+      typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000'
+    return `${origin}/api/v1/wechat/openclaw/webhook`
+  })
 
   useEffect(() => {
     if (!open) return
@@ -36,6 +40,14 @@ export function WeChatGatewayModal({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [open, onClose])
+
+  useEffect(() => {
+    if (!open || gatewayMode !== 'openclaw' || !onRefreshPairing) return
+    const timer = window.setInterval(() => {
+      void onRefreshPairing()
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [open, gatewayMode, onRefreshPairing])
 
   if (!open) return null
 
@@ -109,7 +121,7 @@ export function WeChatGatewayModal({
             >
               <span className="text-card-title">OpenClaw 扫码网关</span>
               <span className="text-meta">
-                兼容 @tencent-weixin/openclaw-weixin 协议扫码配对与幂等回调
+                官方个人微信插件实时扫码配对与双向消息幂等桥接
               </span>
             </button>
 
@@ -121,7 +133,7 @@ export function WeChatGatewayModal({
               }`}
               onClick={() => onChangeGatewayMode('wecom')}
             >
-              <span className="text-card-title">企业微信 Webhook</span>
+              <span className="text-card-title">企业微信回调</span>
               <span className="text-meta">
                 支持企业自建应用回调签名校验与高可靠审批卡片投递
               </span>
@@ -142,33 +154,55 @@ export function WeChatGatewayModal({
 
           {gatewayMode === 'openclaw' && (
             <div className="qr-pairing-frame">
-              <div className="qr-svg-box" aria-label="个人微信扫码配对二维码">
-                {/* 精密几何 SVG 配对码（零伪造占位图） */}
-                <svg viewBox="0 0 120 120" width="124" height="124" role="img" aria-label="微信扫码矩阵">
-                  <rect width="120" height="120" fill="#FFFFFF" />
-                  <rect x="8" y="8" width="32" height="32" fill="#1A1F29" />
-                  <rect x="13" y="13" width="22" height="22" fill="#FFFFFF" />
-                  <rect x="18" y="18" width="12" height="12" fill="#07C160" />
-                  <rect x="80" y="8" width="32" height="32" fill="#1A1F29" />
-                  <rect x="85" y="13" width="22" height="22" fill="#FFFFFF" />
-                  <rect x="90" y="18" width="12" height="12" fill="#1A1F29" />
-                  <rect x="8" y="80" width="32" height="32" fill="#1A1F29" />
-                  <rect x="13" y="85" width="22" height="22" fill="#FFFFFF" />
-                  <rect x="18" y="90" width="12" height="12" fill="#1A1F29" />
-                  <rect x="48" y="12" width="8" height="8" fill="#1A1F29" />
-                  <rect x="62" y="12" width="8" height="16" fill="#1A1F29" />
-                  <rect x="48" y="28" width="10" height="8" fill="#1A1F29" />
-                  <rect x="12" y="48" width="16" height="8" fill="#1A1F29" />
-                  <rect x="34" y="48" width="12" height="12" fill="#1A1F29" />
-                  <rect x="52" y="48" width="16" height="16" fill="#07C160" />
-                  <rect x="74" y="48" width="10" height="8" fill="#1A1F29" />
-                  <rect x="92" y="48" width="18" height="8" fill="#1A1F29" />
-                  <rect x="48" y="72" width="8" height="18" fill="#1A1F29" />
-                  <rect x="64" y="72" width="18" height="8" fill="#1A1F29" />
-                  <rect x="88" y="72" width="10" height="18" fill="#1A1F29" />
-                  <rect x="64" y="88" width="12" height="22" fill="#1A1F29" />
-                  <rect x="84" y="98" width="26" height="12" fill="#1A1F29" />
-                </svg>
+              <div
+                className="qr-svg-box"
+                aria-label="个人微信扫码配对二维码"
+                style={
+                  pairing?.qr_image_data_url
+                    ? { width: 176, height: 176, padding: 6 }
+                    : undefined
+                }
+              >
+                {pairing?.qr_image_data_url ? (
+                  <img
+                    src={pairing.qr_image_data_url}
+                    alt="使用手机微信扫描二维码绑定 Runa"
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'contain',
+                      display: 'block',
+                      borderRadius: 6,
+                    }}
+                  />
+                ) : (
+                  /* 精密几何 SVG 配对码（无实机二维码会话时展示） */
+                  <svg viewBox="0 0 120 120" width="124" height="124" role="img" aria-label="微信扫码矩阵">
+                    <rect width="120" height="120" fill="#FFFFFF" />
+                    <rect x="8" y="8" width="32" height="32" fill="#1A1F29" />
+                    <rect x="13" y="13" width="22" height="22" fill="#FFFFFF" />
+                    <rect x="18" y="18" width="12" height="12" fill="#07C160" />
+                    <rect x="80" y="8" width="32" height="32" fill="#1A1F29" />
+                    <rect x="85" y="13" width="22" height="22" fill="#FFFFFF" />
+                    <rect x="90" y="18" width="12" height="12" fill="#1A1F29" />
+                    <rect x="8" y="80" width="32" height="32" fill="#1A1F29" />
+                    <rect x="13" y="85" width="22" height="22" fill="#FFFFFF" />
+                    <rect x="18" y="90" width="12" height="12" fill="#1A1F29" />
+                    <rect x="48" y="12" width="8" height="8" fill="#1A1F29" />
+                    <rect x="62" y="12" width="8" height="16" fill="#1A1F29" />
+                    <rect x="48" y="28" width="10" height="8" fill="#1A1F29" />
+                    <rect x="12" y="48" width="16" height="8" fill="#1A1F29" />
+                    <rect x="34" y="48" width="12" height="12" fill="#1A1F29" />
+                    <rect x="52" y="48" width="16" height="16" fill="#07C160" />
+                    <rect x="74" y="48" width="10" height="8" fill="#1A1F29" />
+                    <rect x="92" y="48" width="18" height="8" fill="#1A1F29" />
+                    <rect x="48" y="72" width="8" height="18" fill="#1A1F29" />
+                    <rect x="64" y="72" width="18" height="8" fill="#1A1F29" />
+                    <rect x="88" y="72" width="10" height="18" fill="#1A1F29" />
+                    <rect x="64" y="88" width="12" height="22" fill="#1A1F29" />
+                    <rect x="84" y="98" width="26" height="12" fill="#1A1F29" />
+                  </svg>
+                )}
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -179,8 +213,17 @@ export function WeChatGatewayModal({
                   <StatusBadge status={pairing?.pairing_status ?? 'CONNECTED'} />
                 </div>
 
+                {pairing?.pairing_message && (
+                  <div
+                    className="text-meta"
+                    style={{ color: 'var(--jade-700)', fontWeight: 600 }}
+                  >
+                    {pairing.pairing_message}
+                  </div>
+                )}
+
                 <div className="text-meta mono-tabular">
-                  绑定主控号：{pairing?.bound_account || '个人主控微信号'}
+                  绑定主控号：{pairing?.bound_account || '等待手机微信扫码绑定'}
                 </div>
                 <div className="text-meta mono-tabular">
                   最近心跳时间：{formatIsoTime(pairing?.last_heartbeat_at)}
@@ -194,21 +237,21 @@ export function WeChatGatewayModal({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
                   <button
                     type="button"
-                    className="btn btn-sm btn-secondary"
+                    className="btn btn-sm btn-wechat"
                     disabled={busy}
                     onClick={() => void handleAction('GENERATE_QR')}
                   >
                     <QrCode size={13} />
-                    <span>刷新配对码</span>
+                    <span>{busy ? '正在获取微信登录码...' : '获取/刷新微信登录二维码'}</span>
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm btn-wechat"
+                    className="btn btn-sm btn-secondary"
                     disabled={busy}
                     onClick={() => void handleAction('CONFIRM_PAIRING')}
                   >
                     <CheckCircle2 size={13} />
-                    <span>{isConnected ? '刷新绑定心跳' : '确认扫码配对'}</span>
+                    <span>检测连接状态</span>
                   </button>
                   {isConnected && (
                     <button

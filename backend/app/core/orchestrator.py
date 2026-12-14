@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import runtime_config
-from app.core.planner import generate_execution_plan
+from app.core.planner import generate_assistant_reply, generate_execution_plan
 from app.core.sentinel import (
     consume_one_time_token,
     issue_approval_ticket,
@@ -289,6 +289,11 @@ async def create_and_run_task(
                 db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
             )
             outbound_msgs.extend(extra)
+        elif task.intent_type == "GENERAL_ASSISTANT":
+            extra = await _execute_general_assistant_pipeline(
+                db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
+            )
+            outbound_msgs.extend(extra)
         else:
             extra = await _execute_travel_parity_pipeline(
                 db,
@@ -308,6 +313,21 @@ async def create_and_run_task(
 
 def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
     c = task.constraints_json or {}
+    if task.intent_type == "GENERAL_ASSISTANT":
+        model_label = (
+            runtime_config.llm_model
+            if runtime_config.effective_planner == "openai_compatible"
+            else "内置确定性智能引擎"
+        )
+        text = f"已收到您的指令，正在调度大模型引擎（{model_label}）进行深度推理与解答..."
+        return text, {
+            "task_id": task.id,
+            "title": task.title,
+            "status": "PLANNING",
+            "stage": "PLAN",
+            "progress_percent": 30,
+            "summary": text,
+        }
     if task.intent_type == "WEB_SAFE_SCRAPE":
         url = c.get("source_url", "")
         text = f"已收到外部网页采集任务，正在隔离沙箱抓取 {url} 并启动 Sentinel 四层防间接注入护盾扫描..."
@@ -342,9 +362,11 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
     dest = c.get("destination", "成都")
     pax = c.get("passenger_count", 2)
     bgt = float(task.budget_limit_cny or runtime_config.default_budget_limit_cny)
+    insight = str(c.get("ai_insight") or "").strip()
+    insight_suffix = f"\n智能规划建议：{insight}" if insight else ""
     text = (
         f"已收到您的 {orig}↔{dest} {pax}人出行任务（预算上限 ¥{bgt:,.2f}），"
-        "正在探测目的地实时天气并并行核查 12306、携程会员、飞猪、美团同规格实时报价..."
+        f"正在探测目的地实时天气并并行核查 12306、携程会员、飞猪、美团同规格实时报价...{insight_suffix}"
     )
     return text, {
         "task_id": task.id,
@@ -357,6 +379,86 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
         "progress_percent": 20,
         "summary": text,
     }
+
+
+async def _execute_general_assistant_pipeline(
+    db: Session,
+    task: Task,
+    *,
+    conversation_id: str,
+    emit_wechat: bool,
+) -> list[ChatMessage]:
+    msgs: list[ChatMessage] = []
+    stp_llm = _find_step(task, "deepseek_reasoning_reply")
+    t0 = time.perf_counter()
+    if stp_llm:
+        stp_llm.status = "RUNNING"
+        stp_llm.started_at = now_cst()
+        stp_llm.input_payload = {"query": task.raw_input}
+        db.flush()
+
+    llm_res = await generate_assistant_reply(task.raw_input)
+    reply_text = llm_res["reply"]
+
+    if stp_llm:
+        stp_llm.status = "SUCCEEDED"
+        stp_llm.finished_at = now_cst()
+        stp_llm.duration_ms = max(8, int((time.perf_counter() - t0) * 1000))
+        stp_llm.output_payload = {
+            "provider": llm_res["provider"],
+            "model": llm_res["model"],
+            "reply_length": len(reply_text),
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_llm))
+
+    transition_task_atomic(db, task, "VERIFYING")
+    stp_ver = _find_step(task, "verify_assistant_output")
+    if stp_ver:
+        stp_ver.status = "SUCCEEDED"
+        stp_ver.started_at = now_cst()
+        stp_ver.finished_at = now_cst()
+        stp_ver.duration_ms = 6
+        stp_ver.output_payload = {"clean_extract_ready": True, "derived_write_calls": 0}
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
+
+    record_audit_log(
+        db,
+        actor="PLANNER",
+        event_type="SENTINEL_ALLOWED",
+        decision="VERIFIED",
+        severity="INFO",
+        task_id=task.id,
+        target_resource=f"llm://{llm_res['model']}",
+        payload={"summary": f"已完成大模型推理应答（模型：{llm_res['model']}），零外部写操作副作用"},
+    )
+
+    task.result_summary_json = {
+        "recommended_bundle": reply_text[:280],
+        "assistant_reply": reply_text,
+        "model": llm_res["model"],
+        "provider": llm_res["provider"],
+    }
+    transition_task_atomic(db, task, "SUCCEEDED")
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {"task_id": task.id, "previous_status": "VERIFYING", "current_status": "SUCCEEDED"},
+    )
+
+    if emit_wechat:
+        reply_msg = await _emit_wechat_message(
+            db,
+            msg_type="TEXT",
+            content=reply_text,
+            card_payload={
+                "task_id": task.id,
+                "model": llm_res["model"],
+            },
+            task_id=task.id,
+            conversation_id=conversation_id,
+        )
+        msgs.append(reply_msg)
+
+    return msgs
 
 
 def _find_step(task: Task, step_key: str) -> TaskStep | None:

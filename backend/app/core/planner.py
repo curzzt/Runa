@@ -243,6 +243,88 @@ def _deterministic_extract_and_plan(
             ],
         }
 
+    # 2b. Scenario General: Open-Ended WeChat / AI Assistant Conversation & Tasks
+    is_travel_kw = any(
+        kw in text
+        for kw in (
+            "出行",
+            "旅行",
+            "旅游",
+            "周末游",
+            "自驾",
+            "高铁",
+            "动车",
+            "动卧",
+            "12306",
+            "机票",
+            "航班",
+            "酒店",
+            "住宿",
+            "民宿",
+            "往返",
+            "车票",
+            "火车票",
+            "余票",
+            "比价",
+            "携程",
+            "飞猪",
+            "美团",
+            "去哪儿",
+            "预订",
+            "锁单",
+            "订票",
+            "订房",
+            "预算",
+            "登录态",
+        )
+    )
+    city_alt = "|".join(re.escape(c) for c in KNOWN_CITIES)
+    has_directional_route = bool(
+        re.search(
+            rf"(?:从|去|飞|前往|到)\s*({city_alt})|({city_alt})\s*(?:出发|飞|去|到|前往|->|↔|至)\s*({city_alt})",
+            text,
+        )
+    )
+    if (
+        not scen
+        and not fault
+        and explicit_budget is None
+        and not is_travel_kw
+        and not has_directional_route
+    ):
+        short_title = re.sub(r"\s+", " ", text)[:36]
+        return {
+            "intent_type": "GENERAL_ASSISTANT",
+            "title": f"智能对话与任务解答：{short_title}",
+            "planner_provider": "deterministic_smart_fallback",
+            "constraints": {
+                "query": text,
+                "read_only_query": True,
+            },
+            "steps": [
+                {
+                    "step_key": "deepseek_reasoning_reply",
+                    "name": "调用大模型引擎进行深度意图推理与解答生成",
+                    "stage": "EXECUTE",
+                    "tool_name": "planner.llm_assistant",
+                    "executor_tier": "TIER1_API",
+                    "risk_level": "L0_READ_PUBLIC",
+                    "is_side_effect": False,
+                    "depends_on": [],
+                },
+                {
+                    "step_key": "verify_assistant_output",
+                    "name": "独立核验回复安全性与零未授权副作用确认",
+                    "stage": "VERIFY",
+                    "tool_name": "verifier.clean_extract",
+                    "executor_tier": "INTERNAL",
+                    "risk_level": "L0_READ_PUBLIC",
+                    "is_side_effect": False,
+                    "depends_on": ["deepseek_reasoning_reply"],
+                },
+            ],
+        }
+
     # 3. Scenario 1 & Scenario 4 & General Travel Planning / Multi-Platform Parity & Booking
     origin, destination = _extract_cities(text)
     pax = 2
@@ -396,6 +478,29 @@ def _deterministic_extract_and_plan(
     }
 
 
+def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
+    if not raw_text:
+        return None
+    cleaned = re.sub(
+        r"^```(?:json)?|```$", "", raw_text.strip(), flags=re.MULTILINE
+    ).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    m_obj = re.search(r"\{[\s\S]*\}", cleaned)
+    if m_obj:
+        try:
+            parsed = json.loads(m_obj.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
 async def generate_execution_plan(
     raw_input: str,
     *,
@@ -403,7 +508,7 @@ async def generate_execution_plan(
     scenario_type: str | None = None,
     fault_injection: str | None = None,
 ) -> dict[str, Any]:
-    """Generate structured DAG plan via OpenAI-compatible LLM (if configured) or deterministic fallback."""
+    """Generate structured DAG plan via OpenAI-compatible LLM (DeepSeek / OpenAI) or deterministic fallback."""
     base_plan = _deterministic_extract_and_plan(
         raw_input,
         explicit_budget=explicit_budget,
@@ -414,14 +519,21 @@ async def generate_execution_plan(
     if runtime_config.effective_planner != "openai_compatible":
         return base_plan
 
-    # Optional enrichment via OpenAI-compatible endpoint with safe timeout & fallback
+    if base_plan["intent_type"] == "GENERAL_ASSISTANT":
+        base_plan["planner_provider"] = "openai_compatible"
+        base_plan["llm_model"] = runtime_config.llm_model
+        return base_plan
+
+    # Enrichment via OpenAI-compatible / DeepSeek endpoint with reasoning-friendly timeout & fallback
     try:
         prompt = (
-            "Extract JSON travel/task slots from the user request. "
-            "Return ONLY a JSON object with optional keys: origin, destination, passenger_count, budget_limit_cny, title. "
-            f"User request: {raw_input}"
+            "请从用户指令中提取结构化槽位，仅输出一个 JSON 对象（不要输出额外解释），可选字段包括："
+            "origin(出发城市中文名), destination(目的城市中文名), passenger_count(出行人数整数), "
+            "budget_limit_cny(预算上限数字), title(简短中文任务标题，严禁包含英文大写枚举词), "
+            "ai_insight(一句简明专业的中文行程或执行建议，不超过45字)。\n"
+            f"用户指令：{raw_input}"
         )
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=35.0) as client:
             resp = await client.post(
                 f"{runtime_config.llm_base_url}/chat/completions",
                 headers={
@@ -431,25 +543,47 @@ async def generate_execution_plan(
                 json={
                     "model": runtime_config.llm_model,
                     "messages": [
-                        {"role": "system", "content": "You are Runa structured planner. Output strict JSON only."},
+                        {
+                            "role": "system",
+                            "content": "你是 Runa 个人执行智能体结构化规划器。只输出合法 JSON 对象，所有文案使用自然中文。",
+                        },
                         {"role": "user", "content": prompt},
                     ],
-                    "temperature": 0.0,
+                    "max_tokens": 1200,
+                    "temperature": 0.1,
                 },
             )
             resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            content_clean = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.MULTILINE).strip()
-            llm_slots = json.loads(content_clean)
-            if isinstance(llm_slots, dict) and base_plan["intent_type"] in (
-                "TRAVEL_PLAN_BOOKING",
-                "PRICE_COMPARISON",
-            ):
-                for key in ("origin", "destination", "passenger_count", "budget_limit_cny"):
-                    if llm_slots.get(key) is not None and explicit_budget is None:
-                        base_plan["constraints"][key] = llm_slots[key]
+            msg_obj = resp.json()["choices"][0]["message"]
+            content = (msg_obj.get("content") or "").strip()
+            llm_slots = _extract_json_dict(content) or _extract_json_dict(
+                msg_obj.get("reasoning_content") or ""
+            )
+            if isinstance(llm_slots, dict):
+                if base_plan["intent_type"] in (
+                    "TRAVEL_PLAN_BOOKING",
+                    "PRICE_COMPARISON",
+                ):
+                    for key in ("origin", "destination", "passenger_count"):
+                        val = llm_slots.get(key)
+                        if val is not None and str(val).strip():
+                            base_plan["constraints"][key] = val
+                    if (
+                        llm_slots.get("budget_limit_cny") is not None
+                        and explicit_budget is None
+                    ):
+                        try:
+                            b_num = float(llm_slots["budget_limit_cny"])
+                            if b_num > 0:
+                                base_plan["constraints"]["budget_limit_cny"] = b_num
+                        except (TypeError, ValueError):
+                            pass
                 if llm_slots.get("title"):
                     base_plan["title"] = str(llm_slots["title"])[:200]
+                if llm_slots.get("ai_insight"):
+                    base_plan["constraints"]["ai_insight"] = str(
+                        llm_slots["ai_insight"]
+                    ).strip()[:160]
             base_plan["planner_provider"] = "openai_compatible"
             base_plan["llm_model"] = runtime_config.llm_model
     except Exception as exc:
@@ -461,3 +595,59 @@ async def generate_execution_plan(
         base_plan["fallback_reason"] = str(exc)[:160]
 
     return base_plan
+
+
+async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
+    """Generate a natural Chinese response via DeepSeek / OpenAI-compatible LLM for general WeChat inquiries."""
+    if runtime_config.effective_planner == "openai_compatible":
+        try:
+            system_prompt = (
+                "你是 Runa（个人通用执行 AI 智能体系统），运行在用户专属云服务器上，当前接入 DeepSeek 大模型引擎并通过微信协同通道与 Web 控制平面提供服务。\n"
+                "你的核心能力包括：\n"
+                "1. 通用智能问答、方案撰写、代码与日程规划；\n"
+                "2. 跨平台同规格旅行比价（铁路 12306、携程旅行、飞猪旅行、美团酒店）与先审批后锁单；\n"
+                "3. 外部网页安全抓取与四层防提示词注入隔离保护；\n"
+                "4. 定时低价机票/余票自动巡检与微信降价提醒。\n"
+                "回答要求：使用自然、干练、友好的中文直接作答；严禁在给用户的回复中出现任何英文大写下划线状态枚举词。"
+            )
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(
+                    f"{runtime_config.llm_base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {runtime_config.llm_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": runtime_config.llm_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": raw_input},
+                        ],
+                        "max_tokens": 1500,
+                        "temperature": 0.5,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                msg_obj = data["choices"][0]["message"]
+                reply_text = (msg_obj.get("content") or "").strip()
+                if not reply_text:
+                    reply_text = (msg_obj.get("reasoning_content") or "").strip()
+                if reply_text:
+                    return {
+                        "reply": reply_text,
+                        "provider": "openai_compatible",
+                        "model": data.get("model") or runtime_config.llm_model,
+                    }
+        except Exception as exc:
+            logger.warning("LLM assistant call failed (%s); using built-in reply", exc)
+
+    return {
+        "reply": (
+            f"您好！我是 Runa 个人执行智能体助手。已收到您的消息：「{raw_input[:120]}」。\n"
+            "您可以直接向我发送出行规划比价（如“周五杭州去成都双人周末游，预算4000元”）、"
+            "外部攻略网页安全读取、或低价机票定时巡检指令，我将为您全程核验执行。"
+        ),
+        "provider": "deterministic_smart_fallback",
+        "model": "builtin-deterministic",
+    }

@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,15 +53,22 @@ class Settings(BaseSettings):
         alias="XXL_JOB_EXECUTOR_URL",
     )
 
-    # Pluggable LLM Planner (OpenAI-Compatible + Deterministic Smart Fallback)
+    # Pluggable LLM Planner (OpenAI-Compatible / DeepSeek + Deterministic Smart Fallback)
     planner_mode: str = Field(default="auto", alias="PLANNER_MODE")
     openai_base_url: str = Field(
-        default="https://api.openai.com/v1", alias="OPENAI_BASE_URL"
+        default="https://api.openai.com/v1",
+        validation_alias=AliasChoices("OPENAI_BASE_URL", "LLM_BASE_URL"),
     )
-    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
+    openai_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("OPENAI_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY"),
+    )
+    openai_model: str = Field(
+        default="gpt-4o-mini",
+        validation_alias=AliasChoices("OPENAI_MODEL", "LLM_MODEL"),
+    )
 
-    # Sentinel Security & WeChat Gateway
+    # Sentinel Security, Static Hosting & WeChat / OpenClaw Gateway
     default_budget_limit_cny: Decimal = Field(
         default=Decimal("4000.00"), alias="DEFAULT_BUDGET_LIMIT_CNY"
     )
@@ -72,6 +79,12 @@ class Settings(BaseSettings):
     sentinel_strict_mode: bool = Field(default=True, alias="SENTINEL_STRICT_MODE")
     openclaw_webhook_token: str = Field(
         default="runa_openclaw_secret", alias="OPENCLAW_WEBHOOK_TOKEN"
+    )
+    openclaw_bridge_url: str = Field(
+        default="", alias="OPENCLAW_BRIDGE_URL"
+    )
+    runa_static_dir: str = Field(
+        default="", alias="RUNA_STATIC_DIR"
     )
 
 

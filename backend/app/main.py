@@ -91,6 +91,46 @@ async def root() -> dict[str, Any]:
     }
 
 
+from pathlib import Path
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from app.config import settings
+
 app.include_router(api_v1_router)
 app.include_router(ws_router)
 app.include_router(xxl_router)
+
+
+def _resolve_static_dir() -> Path | None:
+    candidates: list[Path] = []
+    if settings.runa_static_dir:
+        candidates.append(Path(settings.runa_static_dir))
+    candidates.append(Path("/app/static"))
+    candidates.append(Path(__file__).resolve().parents[2] / "frontend" / "dist")
+    for p in candidates:
+        if (p / "index.html").is_file():
+            return p.resolve()
+    return None
+
+
+_STATIC_DIR = _resolve_static_dir()
+if _STATIC_DIR is not None:
+    if (_STATIC_DIR / "assets").is_dir():
+        app.mount(
+            "/runa/assets",
+            StaticFiles(directory=str(_STATIC_DIR / "assets")),
+            name="runa_assets",
+        )
+
+    @app.get("/runa", include_in_schema=False)
+    @app.get("/runa/", include_in_schema=False)
+    async def serve_runa_spa_index() -> FileResponse:
+        return FileResponse(str(_STATIC_DIR / "index.html"))
+
+    @app.get("/runa/{subpath:path}", include_in_schema=False)
+    async def serve_runa_spa_subpath(subpath: str) -> FileResponse:
+        candidate = (_STATIC_DIR / subpath).resolve()
+        if str(candidate).startswith(str(_STATIC_DIR)) and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(_STATIC_DIR / "index.html"))
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -224,7 +225,94 @@ async def openclaw_weixin_webhook(
 
     await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
 
-    task, _, _ = await create_and_run_task(
+    # Support quick WeChat text commands (同意/批准/拒绝/恢复重试/改用公开价继续) from real OpenClaw WeChat
+    quick = parse_quick_wechat_command(req.text)
+    if quick is not None and not req.fault_injection:
+        cmd_kind, explicit_apr_id = quick
+        if cmd_kind in ("APPROVE", "REJECT"):
+            apr = (
+                db.get(Approval, explicit_apr_id)
+                if explicit_apr_id
+                else db.scalar(
+                    select(Approval)
+                    .where(Approval.status == "PENDING")
+                    .order_by(Approval.created_at.desc())
+                )
+            )
+            if apr is not None:
+                inbound.related_task_id = apr.task_id
+                inbound.related_approval_id = apr.id
+                db.commit()
+                res = await handle_approval_decision(
+                    db,
+                    approval=apr,
+                    decision=cmd_kind,
+                    expected_params_hash=apr.params_hash,
+                    approval_nonce=apr.approval_nonce,
+                    decision_channel="WECHAT",
+                    decision_by=req.from_wxid,
+                )
+                recent_out = list(
+                    db.scalars(
+                        select(ChatMessage)
+                        .where(
+                            ChatMessage.related_task_id == apr.task_id,
+                            ChatMessage.direction == "OUTBOUND",
+                        )
+                        .order_by(ChatMessage.created_at.desc())
+                        .limit(1)
+                    ).all()
+                )
+                reply_text = (
+                    recent_out[0].content
+                    if recent_out
+                    else f"已完成审批处理，当前任务状态：{res['task_status']}"
+                )
+                return {
+                    "accepted": True,
+                    "deduplicated": False,
+                    "task_id": apr.task_id,
+                    "task_status": res["task_status"],
+                    "reply_text": reply_text,
+                }
+
+        if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE"):
+            waiting_task = db.scalar(
+                select(Task)
+                .where(Task.status == "WAITING_HUMAN")
+                .order_by(Task.updated_at.desc())
+            )
+            if waiting_task is not None:
+                inbound.related_task_id = waiting_task.id
+                db.commit()
+                resolution = (
+                    "RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC"
+                )
+                t_summary = await resolve_human_takeover(
+                    db, task=waiting_task, resolution=resolution
+                )
+                recent_out = list(
+                    db.scalars(
+                        select(ChatMessage)
+                        .where(
+                            ChatMessage.related_task_id == waiting_task.id,
+                            ChatMessage.direction == "OUTBOUND",
+                        )
+                        .order_by(ChatMessage.created_at.desc())
+                        .limit(1)
+                    ).all()
+                )
+                return {
+                    "accepted": True,
+                    "deduplicated": False,
+                    "task_id": waiting_task.id,
+                    "task_status": t_summary["status"],
+                    "reply_text": recent_out[0].content
+                    if recent_out
+                    else "已完成人工协同恢复处理。",
+                }
+
+    task, ack_msg, outbound_msgs = await create_and_run_task(
         db,
         raw_input=req.text,
         source_channel="OPENCLAW_WEIXIN",
@@ -235,16 +323,48 @@ async def openclaw_weixin_webhook(
     inbound.related_task_id = task.id
     db.commit()
 
+    non_ack_msgs = [
+        m for m in outbound_msgs if ack_msg is None or m.id != ack_msg.id
+    ]
+    chosen_msgs = non_ack_msgs if non_ack_msgs else outbound_msgs
+    reply_segments = [m.content.strip() for m in chosen_msgs if m.content and m.content.strip()]
+    if task.status == "WAITING_APPROVAL":
+        reply_segments.append(
+            "👉 请在微信直接回复「同意」批准锁单，或回复「拒绝」取消本次预订（您也可在 Runa Web 控制平面查看比价矩阵与审计详情）。"
+        )
+    elif task.status == "WAITING_HUMAN":
+        reply_segments.append(
+            "👉 您可以回复「恢复重试」继续执行，或回复「改用公开价继续」降级查询公开报价。"
+        )
+    reply_text = "\n\n".join(reply_segments) if reply_segments else f"任务已受理：{task.title}"
+
     return {
         "accepted": True,
         "deduplicated": False,
         "task_id": task.id,
         "task_status": task.status,
+        "reply_text": reply_text,
     }
 
 
 @router.get("/pairing")
 async def get_wechat_pairing() -> dict[str, Any]:
+    bridge_url = (settings.openclaw_bridge_url or "").strip().rstrip("/")
+    if bridge_url:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"{bridge_url}/status")
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        return {
+                            **_PAIRING_STATE,
+                            **data,
+                            "last_heartbeat_at": data.get("last_heartbeat_at")
+                            or to_iso8601(now_cst()),
+                        }
+        except Exception:
+            pass
     return {
         **_PAIRING_STATE,
         "last_heartbeat_at": to_iso8601(now_cst()),
@@ -254,6 +374,33 @@ async def get_wechat_pairing() -> dict[str, Any]:
 @router.post("/pairing")
 async def manage_wechat_pairing(req: PairingActionRequest) -> dict[str, Any]:
     act = req.action.strip().upper()
+    if act not in ("GENERATE_QR", "CONFIRM_PAIRING", "DISCONNECT"):
+        raise RunaAPIError(
+            status_code=422,
+            code="INVALID_PAIRING_ACTION",
+            message=f"不支持的配对操作: {req.action}",
+        )
+
+    bridge_url = (settings.openclaw_bridge_url or "").strip().rstrip("/")
+    if bridge_url:
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                r = await client.post(
+                    f"{bridge_url}/action",
+                    json={"action": act, "account_alias": req.account_alias},
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        return {
+                            **_PAIRING_STATE,
+                            **data,
+                            "last_heartbeat_at": data.get("last_heartbeat_at")
+                            or to_iso8601(now_cst()),
+                        }
+        except Exception:
+            pass
+
     if act == "GENERATE_QR":
         qr_id = new_id("qrs")
         _PAIRING_STATE["pairing_status"] = "AWAITING_SCAN"
@@ -276,12 +423,6 @@ async def manage_wechat_pairing(req: PairingActionRequest) -> dict[str, Any]:
         _PAIRING_STATE["qr_session_id"] = None
         _PAIRING_STATE["qr_code_url"] = None
         _PAIRING_STATE["long_connection_alive"] = False
-    else:
-        raise RunaAPIError(
-            status_code=422,
-            code="INVALID_PAIRING_ACTION",
-            message=f"不支持的配对操作: {req.action}",
-        )
 
     return {
         **_PAIRING_STATE,

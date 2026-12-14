@@ -227,6 +227,8 @@ export interface WeChatPairingStatus {
   bound_account?: string | null
   qr_session_id?: string | null
   qr_code_url?: string | null
+  qr_image_data_url?: string | null
+  pairing_message?: string | null
   long_connection_alive?: boolean
   last_heartbeat_at?: string | null
 }
