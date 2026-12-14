@@ -1,0 +1,148 @@
+name: Deploy Runa Production
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-runa-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build Frontend & Deploy to Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & build (/runa/)
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc -b
+          npx vite build --base=/runa/
+          test -f dist/index.html
+          test -f dist/favicon.svg
+          test -f dist/icons/icon-squircle-192.png
+
+      - name: Configure SSH deployment key
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${DEPLOY_PORT:-22}" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync backend source and built frontend dist to server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          SSH_CMD="ssh -i ~/.ssh/deploy_key -p ${DEPLOY_PORT:-22} -o BatchMode=yes -o StrictHostKeyChecking=yes"
+          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${DEPLOY_PATH}/backend/app' '${DEPLOY_PATH}/frontend/dist'"
+
+          rsync -az --delete \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            -e "$SSH_CMD" \
+            backend/app/ "${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}/backend/app/"
+
+          rsync -az \
+            -e "$SSH_CMD" \
+            backend/requirements.txt backend/pytest.ini backend/.env.example \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}/backend/"
+
+          rsync -az --delete \
+            -e "$SSH_CMD" \
+            frontend/dist/ "${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}/frontend/dist/"
+
+      - name: Rebuild Docker image, restart container & verify health
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT:-22}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "DEPLOY_PATH='${DEPLOY_PATH}' DEPLOY_SHA='${DEPLOY_SHA}' bash -s" <<'REMOTE_EOF'
+          set -euo pipefail
+          cd "${DEPLOY_PATH}"
+
+          echo "[1/4] Tagging current image as rollback backup..."
+          if docker image inspect runa-backend:latest >/dev/null 2>&1; then
+            docker tag runa-backend:latest runa-backend:rollback
+          fi
+
+          echo "[2/4] Building runa-backend:latest for commit ${DEPLOY_SHA:0:7}..."
+          docker build -f Dockerfile.backend -t runa-backend:latest .
+
+          echo "[3/4] Recreating runa-backend container..."
+          docker stop runa-backend >/dev/null 2>&1 || true
+          docker rm runa-backend >/dev/null 2>&1 || true
+          docker run -d \
+            --name runa-backend \
+            --restart unless-stopped \
+            --network host \
+            --env-file "${DEPLOY_PATH}/backend.env" \
+            runa-backend:latest
+
+          echo "[4/4] Waiting for health endpoint..."
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/v1/system/health >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: runa-backend failed health check; rolling back to previous image..."
+            docker logs --tail 60 runa-backend || true
+            docker rm -f runa-backend >/dev/null 2>&1 || true
+            if docker image inspect runa-backend:rollback >/dev/null 2>&1; then
+              docker tag runa-backend:rollback runa-backend:latest
+              docker run -d \
+                --name runa-backend \
+                --restart unless-stopped \
+                --network host \
+                --env-file "${DEPLOY_PATH}/backend.env" \
+                runa-backend:latest
+              echo "Rollback container started."
+            fi
+            exit 1
+          fi
+
+          curl -fsSI http://127.0.0.1:18080/runa/ | head -n 5
+          curl -fsSI http://127.0.0.1:18080/runa/favicon.svg | head -n 5
+          curl -fsSI http://127.0.0.1:18080/runa/icons/icon-squircle-192.png | head -n 5
+
+          docker image prune -f >/dev/null 2>&1 || true
+          echo "Deployment succeeded for commit ${DEPLOY_SHA:0:7}!"
+          REMOTE_EOF
