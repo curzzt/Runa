@@ -134,6 +134,8 @@ export function platformDisplayName(platform: string | null | undefined): string
       return '飞猪旅行'
     case 'meituan':
       return '美团酒店'
+    case 'atour':
+      return '亚朵官方'
     case 'qunar':
       return '去哪儿网'
     case 'live_web':

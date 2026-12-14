@@ -53,19 +53,19 @@ class Settings(BaseSettings):
         alias="XXL_JOB_EXECUTOR_URL",
     )
 
-    # Pluggable LLM Planner (OpenAI-Compatible / DeepSeek + Deterministic Smart Fallback)
+    # Pluggable LLM Planner (DeepSeek V4.1 Flash latest default + OpenAI-Compatible + Deterministic Fallback)
     planner_mode: str = Field(default="auto", alias="PLANNER_MODE")
     openai_base_url: str = Field(
-        default="https://api.openai.com/v1",
-        validation_alias=AliasChoices("OPENAI_BASE_URL", "LLM_BASE_URL"),
+        default="https://api.deepseek.com/v1",
+        validation_alias=AliasChoices("DEEPSEEK_BASE_URL", "OPENAI_BASE_URL", "LLM_BASE_URL"),
     )
     openai_api_key: str = Field(
         default="",
-        validation_alias=AliasChoices("OPENAI_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY"),
+        validation_alias=AliasChoices("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY"),
     )
     openai_model: str = Field(
-        default="gpt-4o-mini",
-        validation_alias=AliasChoices("OPENAI_MODEL", "LLM_MODEL"),
+        default="deepseek-flash",
+        validation_alias=AliasChoices("DEEPSEEK_MODEL", "OPENAI_MODEL", "LLM_MODEL"),
     )
 
     # Sentinel Security, Static Hosting & WeChat / OpenClaw Gateway
@@ -83,9 +83,55 @@ class Settings(BaseSettings):
     openclaw_bridge_url: str = Field(
         default="", alias="OPENCLAW_BRIDGE_URL"
     )
+    wechat_allowed_users: str = Field(
+        default="", alias="WECHAT_ALLOWED_USERS"
+    )
+
+    # Enterprise WeChat (WeCom / 企业微信自建应用 — Route A)
+    wecom_enabled: bool = Field(default=False, alias="WECOM_ENABLED")
+    wecom_corp_id: str = Field(default="", alias="WECOM_CORP_ID")
+    wecom_agent_id: str = Field(default="", alias="WECOM_AGENT_ID")
+    wecom_corp_secret: str = Field(default="", alias="WECOM_CORP_SECRET")
+    wecom_token: str = Field(default="", alias="WECOM_TOKEN")
+    wecom_encoding_aes_key: str = Field(default="", alias="WECOM_ENCODING_AES_KEY")
+    wecom_allowed_users: str = Field(default="", alias="WECOM_ALLOWED_USERS")
+    wecom_default_to_user: str = Field(default="", alias="WECOM_DEFAULT_TO_USER")
+
+    # Live Travel Connectors (12306, Ctrip, Fliggy, Meituan, Atour)
+    # Modes: "live" (real HTTP/Playwright/API, never fake data), "hybrid" (real first), "simulation" (test/demo sandbox)
+    travel_connector_mode: str = Field(default="live", alias="TRAVEL_CONNECTOR_MODE")
+    runa_browser_profiles_dir: str = Field(
+        default="~/.runa/profiles", alias="RUNA_BROWSER_PROFILES_DIR"
+    )
+    playwright_headless: bool = Field(default=True, alias="PLAYWRIGHT_HEADLESS")
+    travel_fetch_timeout_sec: float = Field(default=18.0, alias="TRAVEL_FETCH_TIMEOUT_SEC")
+    ctrip_api_base_url: str = Field(default="", alias="CTRIP_API_BASE_URL")
+    ctrip_api_key: str = Field(default="", alias="CTRIP_API_KEY")
+    fliggy_api_base_url: str = Field(default="", alias="FLIGGY_API_BASE_URL")
+    fliggy_api_key: str = Field(default="", alias="FLIGGY_API_KEY")
+    meituan_api_base_url: str = Field(default="", alias="MEITUAN_API_BASE_URL")
+    meituan_api_key: str = Field(default="", alias="MEITUAN_API_KEY")
+    atour_api_base_url: str = Field(default="", alias="ATOUR_API_BASE_URL")
+    atour_api_key: str = Field(default="", alias="ATOUR_API_KEY")
+
     runa_static_dir: str = Field(
         default="", alias="RUNA_STATIC_DIR"
     )
+
+
+def _mask_secret(raw: str | None) -> str | None:
+    key = (raw or "").strip()
+    if not key:
+        return None
+    if len(key) <= 8:
+        return "****"
+    return f"{key[:3]}-****...{key[-4:]}"
+
+
+def _parse_csv_users(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [u.strip() for u in raw.replace(";", ",").split(",") if u.strip()]
 
 
 class RuntimeConfigManager:
@@ -102,6 +148,31 @@ class RuntimeConfigManager:
         self.approval_ttl_seconds: int = base.approval_ttl_seconds
         self.sentinel_strict_mode: bool = base.sentinel_strict_mode
 
+        # WeCom (Route A) runtime settings
+        self.wecom_enabled: bool = base.wecom_enabled
+        self.wecom_corp_id: str = base.wecom_corp_id
+        self.wecom_agent_id: str = base.wecom_agent_id
+        self.wecom_corp_secret: str = base.wecom_corp_secret
+        self.wecom_token: str = base.wecom_token
+        self.wecom_encoding_aes_key: str = base.wecom_encoding_aes_key
+        self.wecom_allowed_users: str = base.wecom_allowed_users
+        self.wecom_default_to_user: str = base.wecom_default_to_user
+        self.wechat_allowed_users: str = base.wechat_allowed_users
+
+        # Live Travel Connector runtime mode
+        self.travel_connector_mode: str = base.travel_connector_mode.strip().lower() or "live"
+        self.runa_browser_profiles_dir: str = base.runa_browser_profiles_dir
+        self.playwright_headless: bool = base.playwright_headless
+        self.travel_fetch_timeout_sec: float = base.travel_fetch_timeout_sec
+
+    @property
+    def wecom_allowed_users_list(self) -> list[str]:
+        return _parse_csv_users(self.wecom_allowed_users)
+
+    @property
+    def wechat_allowed_users_list(self) -> list[str]:
+        return _parse_csv_users(self.wechat_allowed_users)
+
     @property
     def effective_planner(self) -> str:
         if self.planner_mode == "fallback":
@@ -116,12 +187,7 @@ class RuntimeConfigManager:
 
     @property
     def llm_api_key_masked(self) -> str | None:
-        key = (self.llm_api_key or "").strip()
-        if not key:
-            return None
-        if len(key) <= 8:
-            return "****"
-        return f"{key[:3]}-****...{key[-4:]}"
+        return _mask_secret(self.llm_api_key)
 
     def update(self, updates: dict[str, Any]) -> dict[str, Any]:
         if "planner_mode" in updates and updates["planner_mode"] is not None:
@@ -156,7 +222,60 @@ class RuntimeConfigManager:
             and updates["sentinel_strict_mode"] is not None
         ):
             self.sentinel_strict_mode = bool(updates["sentinel_strict_mode"])
+
+        # WeCom hot-update fields
+        if "wecom_enabled" in updates and updates["wecom_enabled"] is not None:
+            self.wecom_enabled = bool(updates["wecom_enabled"])
+        if "wecom_corp_id" in updates and updates["wecom_corp_id"] is not None:
+            self.wecom_corp_id = str(updates["wecom_corp_id"]).strip()
+        if "wecom_agent_id" in updates and updates["wecom_agent_id"] is not None:
+            self.wecom_agent_id = str(updates["wecom_agent_id"]).strip()
+        if "wecom_corp_secret" in updates and updates["wecom_corp_secret"] is not None:
+            self.wecom_corp_secret = str(updates["wecom_corp_secret"]).strip()
+        if "wecom_token" in updates and updates["wecom_token"] is not None:
+            self.wecom_token = str(updates["wecom_token"]).strip()
+        if "wecom_encoding_aes_key" in updates and updates["wecom_encoding_aes_key"] is not None:
+            self.wecom_encoding_aes_key = str(updates["wecom_encoding_aes_key"]).strip()
+        if "wecom_allowed_users" in updates and updates["wecom_allowed_users"] is not None:
+            self.wecom_allowed_users = str(updates["wecom_allowed_users"]).strip()
+        if "wecom_default_to_user" in updates and updates["wecom_default_to_user"] is not None:
+            self.wecom_default_to_user = str(updates["wecom_default_to_user"]).strip()
+        if "wechat_allowed_users" in updates and updates["wechat_allowed_users"] is not None:
+            self.wechat_allowed_users = str(updates["wechat_allowed_users"]).strip()
+
+        # Travel connector hot-update fields
+        if "travel_connector_mode" in updates and updates["travel_connector_mode"] is not None:
+            mode = str(updates["travel_connector_mode"]).strip().lower()
+            if mode in ("live", "hybrid", "simulation"):
+                self.travel_connector_mode = mode
+        if "playwright_headless" in updates and updates["playwright_headless"] is not None:
+            self.playwright_headless = bool(updates["playwright_headless"])
+
         return self.to_public_dict()
+
+    def to_wecom_public_dict(self) -> dict[str, Any]:
+        return {
+            "wecom_enabled": self.wecom_enabled,
+            "wecom_corp_id": self.wecom_corp_id,
+            "wecom_agent_id": self.wecom_agent_id,
+            "wecom_corp_secret_configured": bool(self.wecom_corp_secret),
+            "wecom_corp_secret_masked": _mask_secret(self.wecom_corp_secret),
+            "wecom_token_configured": bool(self.wecom_token),
+            "wecom_encoding_aes_key_configured": len(self.wecom_encoding_aes_key.strip()) == 43,
+            "wecom_callback_ready": bool(
+                self.wecom_corp_id
+                and self.wecom_token
+                and len(self.wecom_encoding_aes_key.strip()) == 43
+            ),
+            "wecom_push_ready": bool(
+                self.wecom_enabled
+                and self.wecom_corp_id
+                and self.wecom_agent_id
+                and self.wecom_corp_secret
+            ),
+            "wecom_allowed_users": self.wecom_allowed_users_list,
+            "wecom_default_to_user": self.wecom_default_to_user,
+        }
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -170,8 +289,12 @@ class RuntimeConfigManager:
             "single_order_limit_cny": float(self.single_order_limit_cny),
             "approval_ttl_seconds": self.approval_ttl_seconds,
             "sentinel_strict_mode": self.sentinel_strict_mode,
+            "travel_connector_mode": self.travel_connector_mode,
+            "playwright_headless": self.playwright_headless,
+            **self.to_wecom_public_dict(),
         }
 
 
 settings = Settings()
 runtime_config = RuntimeConfigManager(settings)
+

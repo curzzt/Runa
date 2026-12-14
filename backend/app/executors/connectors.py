@@ -17,7 +17,9 @@ PLATFORM_NODE_IDS: dict[str, str] = {
     "ctrip": "nde_browser_ctrip",
     "fliggy": "nde_browser_fliggy",
     "meituan": "nde_browser_meituan",
+    "atour": "nde_browser_atour",
 }
+
 
 CITY_DISTANCE_FACTOR: dict[tuple[str, str], Decimal] = {
     ("杭州", "成都"): Decimal("1.00"),
@@ -684,3 +686,115 @@ def probe_monitor_lowest_quote(
         "cancellation_terms": "按航司/铁路现行特惠客规退改",
         "evidence_ref": f"evd_mon_{sha256_hex(f'{item_id}:{final_price}:{to_iso8601(ts)}')[:12]}",
     }
+
+
+async def collect_multi_platform_travel_quotes_async(
+    db: Session,
+    *,
+    origin: str,
+    destination: str,
+    depart_date: str,
+    return_date: str | None,
+    passenger_count: int,
+    nights: int = 2,
+    prefer_rail_only: bool = False,
+    allow_public_degrade: bool = False,
+    price_drift_amount: Decimal = Decimal("0.00"),
+    hotel_keyword: str = "亚朵",
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Mode-aware travel quote collector: live real scraping/API by default, simulation for test mode."""
+    from app.config import runtime_config
+    from app.executors.live_connectors import collect_live_multi_platform_quotes
+
+    mode = (runtime_config.travel_connector_mode or "live").strip().lower()
+    if mode == "simulation":
+        return collect_multi_platform_travel_quotes(
+            db,
+            origin=origin,
+            destination=destination,
+            depart_date=depart_date,
+            return_date=return_date,
+            passenger_count=passenger_count,
+            nights=nights,
+            prefer_rail_only=prefer_rail_only,
+            allow_public_degrade=allow_public_degrade,
+            price_drift_amount=price_drift_amount,
+        )
+
+    # Live / Hybrid mode: check explicitly expired DB nodes first if not degraded
+    platforms = ["12306"] if prefer_rail_only else ["12306", "ctrip", "fliggy", "meituan", "atour"]
+    _, node_disclosures = inspect_platform_nodes(
+        db, platforms, allow_public_degrade=allow_public_degrade
+    )
+
+    live_quotes, live_disclosures, first_takeover = await collect_live_multi_platform_quotes(
+        origin=origin,
+        destination=destination,
+        depart_date=depart_date,
+        return_date=return_date,
+        passenger_count=passenger_count,
+        nights=nights,
+        prefer_rail_only=prefer_rail_only,
+        platforms=platforms,
+        hotel_keyword=hotel_keyword,
+    )
+
+    combined_disclosures = [*node_disclosures, *live_disclosures]
+
+    # If live scrape returned zero quotes AND hit a login/CAPTCHA wall, pause cleanly to WAITING_HUMAN
+    if not live_quotes and first_takeover is not None and not allow_public_degrade:
+        plat = first_takeover.platform
+        raise SessionTakeoverRequiredError(
+            node_id=PLATFORM_NODE_IDS.get(plat, f"nde_browser_{plat}"),
+            platform=plat,
+            session_status=first_takeover.takeover_status or "EXPIRED",
+            reason=first_takeover.takeover_reason
+            or f"{plat} 实时查询触发登录或验证墙，请完成本人登录后重试。",
+        )
+
+    return live_quotes, combined_disclosures
+
+
+async def probe_monitor_lowest_quote_async(
+    *,
+    origin: str,
+    destination: str,
+    depart_date: str,
+    item_type: str,
+    threshold_cny: Decimal,
+    passenger_count: int = 1,
+    platforms: list[str] | None = None,
+    trigger_flash_drop: bool = True,
+) -> dict[str, Any] | None:
+    """Mode-aware monitor prober: uses real live connectors in live mode; returns None if unreachable (never fakes)."""
+    from app.config import runtime_config
+    from app.executors.live_connectors import collect_live_multi_platform_quotes
+
+    mode = (runtime_config.travel_connector_mode or "live").strip().lower()
+    if mode == "simulation":
+        return probe_monitor_lowest_quote(
+            origin=origin,
+            destination=destination,
+            item_type=item_type,
+            threshold_cny=threshold_cny,
+            passenger_count=passenger_count,
+            platforms=platforms,
+            trigger_flash_drop=trigger_flash_drop,
+        )
+
+    target_platforms = platforms or (["12306"] if item_type == "train" else ["ctrip", "fliggy"])
+    live_quotes, _, _ = await collect_live_multi_platform_quotes(
+        origin=origin,
+        destination=destination,
+        depart_date=depart_date,
+        return_date=depart_date,
+        passenger_count=passenger_count,
+        nights=1,
+        prefer_rail_only=(item_type == "train"),
+        platforms=target_platforms,
+    )
+    matched = [q for q in live_quotes if q.get("item_type") == item_type and q.get("final_price")]
+    if not matched:
+        return None
+    return min(matched, key=lambda q: Decimal(str(q["final_price"])))
+

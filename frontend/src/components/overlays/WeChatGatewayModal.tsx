@@ -1,6 +1,7 @@
-import { CheckCircle2, QrCode, RefreshCw, ShieldCheck, Unplug, X } from 'lucide-react'
+import { CheckCircle2, QrCode, RefreshCw, Send, ShieldCheck, Unplug, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import type { GatewayMode, WeChatPairingStatus } from '../../types/runa'
+import { runaApi } from '../../api/client'
+import type { GatewayMode, WeChatPairingStatus, WeComStatus } from '../../types/runa'
 import { formatIsoTime } from '../../utils/format'
 import { StatusBadge } from '../common/StatusBadge'
 
@@ -26,11 +27,20 @@ export function WeChatGatewayModal({
   onClose,
 }: WeChatGatewayModalProps) {
   const [busy, setBusy] = useState(false)
-  const [wecomWebhookUrl, setWecomWebhookUrl] = useState(() => {
-    const origin =
-      typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000'
-    return `${origin}/api/v1/wechat/openclaw/webhook`
-  })
+  const [wecomStatus, setWecomStatus] = useState<WeComStatus | null>(null)
+  const [wecomEnabled, setWecomEnabled] = useState(true)
+  const [wecomCorpId, setWecomCorpId] = useState('')
+  const [wecomAgentId, setWecomAgentId] = useState('')
+  const [wecomCorpSecret, setWecomCorpSecret] = useState('')
+  const [wecomToken, setWecomToken] = useState('')
+  const [wecomAesKey, setWecomAesKey] = useState('')
+  const [wecomAllowedUsers, setWecomAllowedUsers] = useState('')
+  const [wecomDefaultUser, setWecomDefaultUser] = useState('')
+  const [wecomFeedback, setWecomFeedback] = useState<string | null>(null)
+
+  const wecomCallbackUrl = `${
+    typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com'
+  }/api/v1/wechat/wecom/callback`
 
   useEffect(() => {
     if (!open) return
@@ -49,6 +59,21 @@ export function WeChatGatewayModal({
     return () => window.clearInterval(timer)
   }, [open, gatewayMode, onRefreshPairing])
 
+  useEffect(() => {
+    if (!open || gatewayMode !== 'wecom') return
+    void runaApi
+      .getWeComStatus()
+      .then((st) => {
+        setWecomStatus(st)
+        setWecomEnabled(st.wecom_enabled)
+        setWecomCorpId(st.wecom_corp_id || '')
+        setWecomAgentId(st.wecom_agent_id || '')
+        setWecomAllowedUsers((st.wecom_allowed_users || []).join(','))
+        setWecomDefaultUser(st.wecom_default_to_user || '')
+      })
+      .catch(() => {})
+  }, [open, gatewayMode])
+
   if (!open) return null
 
   const handleAction = async (
@@ -57,6 +82,57 @@ export function WeChatGatewayModal({
     setBusy(true)
     try {
       await onPairingAction(action)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSaveWeCom = async () => {
+    setBusy(true)
+    setWecomFeedback(null)
+    try {
+      const payload: Record<string, unknown> = {
+        wecom_enabled: wecomEnabled,
+        wecom_corp_id: wecomCorpId.trim(),
+        wecom_agent_id: wecomAgentId.trim(),
+        wecom_allowed_users: wecomAllowedUsers.trim(),
+        wecom_default_to_user: wecomDefaultUser.trim(),
+      }
+      if (wecomCorpSecret.trim()) payload.wecom_corp_secret = wecomCorpSecret.trim()
+      if (wecomToken.trim()) payload.wecom_token = wecomToken.trim()
+      if (wecomAesKey.trim()) payload.wecom_encoding_aes_key = wecomAesKey.trim()
+
+      const updated = await runaApi.updateWeComConfig(payload)
+      setWecomStatus(updated)
+      setWecomCorpSecret('')
+      setWecomToken('')
+      setWecomAesKey('')
+      setWecomFeedback(
+        updated.wecom_callback_ready && updated.wecom_push_ready
+          ? '企业微信配置已保存且收发通道均就绪！可在企微后台完成回调验证或点击下方测试推送。'
+          : '配置已保存。请确认已填入 CorpID、AgentID、CorpSecret、Token 与 43 位 EncodingAESKey。',
+      )
+    } catch (err) {
+      setWecomFeedback(err instanceof Error ? err.message : '保存企业微信配置失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleTestWeComPush = async () => {
+    setBusy(true)
+    setWecomFeedback(null)
+    try {
+      const res = await runaApi.testWeComPush({
+        to_user: wecomDefaultUser.trim() || undefined,
+      })
+      setWecomFeedback(
+        res.sent
+          ? `测试消息已成功推送至企业微信成员 ${res.to_user || ''}（开启微信插件后将在个人微信内直接收到）。`
+          : '推送未成功，请检查企微可信 IP 与应用参数。',
+      )
+    } catch (err) {
+      setWecomFeedback(err instanceof Error ? err.message : '测试推送失败')
     } finally {
       setBusy(false)
     }
@@ -76,13 +152,13 @@ export function WeChatGatewayModal({
         className="modal-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="微信与 OpenClaw 网关通道配置"
+        aria-label="微信与企业微信网关通道配置"
       >
         <div className="modal-header">
           <div>
-            <h2 className="text-view-title">微信协同与 OpenClaw 网关配置</h2>
+            <h2 className="text-view-title">微信协同与企业微信网关配置</h2>
             <p className="text-meta">
-              管理本地沙箱直连、OpenClaw 个人微信扫码桥接与企业微信回调通道
+              管理企业微信自建应用双向回调（推荐路线 A）、OpenClaw 扫码桥接与本地沙箱通道
             </p>
           </div>
           <button
@@ -98,16 +174,16 @@ export function WeChatGatewayModal({
         <div className="modal-body">
           <div className="gateway-mode-grid">
             <button
-              id="gateway-mode-sandbox"
+              id="gateway-mode-wecom"
               type="button"
               className={`gateway-mode-option ${
-                gatewayMode === 'sandbox' ? 'is-selected' : ''
+                gatewayMode === 'wecom' ? 'is-selected' : ''
               }`}
-              onClick={() => onChangeGatewayMode('sandbox')}
+              onClick={() => onChangeGatewayMode('wecom')}
             >
-              <span className="text-card-title">本地沙箱直连</span>
+              <span className="text-card-title">企业微信回调（推荐）</span>
               <span className="text-meta">
-                零外部依赖即时联调，与左侧微信终端毫秒级双向同步
+                AES-256-CBC 官方加解密回调 + 主动推送，开启微工作台即可在个人微信收发
               </span>
             </button>
 
@@ -121,21 +197,21 @@ export function WeChatGatewayModal({
             >
               <span className="text-card-title">OpenClaw 扫码网关</span>
               <span className="text-meta">
-                官方个人微信插件实时扫码配对与双向消息幂等桥接
+                个人微信插件实时扫码配对与双向消息幂等桥接
               </span>
             </button>
 
             <button
-              id="gateway-mode-wecom"
+              id="gateway-mode-sandbox"
               type="button"
               className={`gateway-mode-option ${
-                gatewayMode === 'wecom' ? 'is-selected' : ''
+                gatewayMode === 'sandbox' ? 'is-selected' : ''
               }`}
-              onClick={() => onChangeGatewayMode('wecom')}
+              onClick={() => onChangeGatewayMode('sandbox')}
             >
-              <span className="text-card-title">企业微信回调</span>
+              <span className="text-card-title">本地沙箱直连</span>
               <span className="text-meta">
-                支持企业自建应用回调签名校验与高可靠审批卡片投递
+                零外部依赖即时联调，与左侧微信终端毫秒级双向同步
               </span>
             </button>
           </div>
@@ -176,7 +252,6 @@ export function WeChatGatewayModal({
                     }}
                   />
                 ) : (
-                  /* 精密几何 SVG 配对码（无实机二维码会话时展示） */
                   <svg viewBox="0 0 120 120" width="124" height="124" role="img" aria-label="微信扫码矩阵">
                     <rect width="120" height="120" fill="#FFFFFF" />
                     <rect x="8" y="8" width="32" height="32" fill="#1A1F29" />
@@ -207,17 +282,12 @@ export function WeChatGatewayModal({
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span className="text-card-title">
-                    个人微信扫码桥接通道
-                  </span>
+                  <span className="text-card-title">个人微信扫码桥接通道</span>
                   <StatusBadge status={pairing?.pairing_status ?? 'CONNECTED'} />
                 </div>
 
                 {pairing?.pairing_message && (
-                  <div
-                    className="text-meta"
-                    style={{ color: 'var(--jade-700)', fontWeight: 600 }}
-                  >
+                  <div className="text-meta" style={{ color: 'var(--jade-700)', fontWeight: 600 }}>
                     {pairing.pairing_message}
                   </div>
                 )}
@@ -231,7 +301,7 @@ export function WeChatGatewayModal({
 
                 <div className="text-meta" style={{ color: 'var(--ink-secondary)' }}>
                   <ShieldCheck size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                  安全边界：严格校验发送者白名单身份与消息唯一标识幂等去重，拒绝非本人群聊指令触发任何交易操作。
+                  安全边界：强制校验 X-OpenClaw-Token 与发送者白名单，拒绝非本人指令触发交易操作。
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
@@ -271,20 +341,157 @@ export function WeChatGatewayModal({
 
           {gatewayMode === 'wecom' && (
             <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span className="text-card-title">企业微信自建应用（路线 A · 个人微信微工作台直连）</span>
+                <StatusBadge
+                  status={
+                    wecomStatus?.wecom_callback_ready && wecomStatus?.wecom_push_ready
+                      ? 'CONNECTED'
+                      : 'PENDING'
+                  }
+                />
+              </div>
+
               <div className="form-field">
                 <label className="form-label" htmlFor="input-wecom-webhook">
-                  企业微信回调接收地址（支持签名与令牌双重校验）
+                  企微后台「接收消息 API URL」（需公网 HTTPS 指向此路径）
                 </label>
                 <input
                   id="input-wecom-webhook"
                   type="text"
                   className="input-control mono-tabular"
-                  value={wecomWebhookUrl}
-                  onChange={(e) => setWecomWebhookUrl(e.target.value)}
+                  value={wecomCallbackUrl}
+                  readOnly
                 />
               </div>
-              <div className="text-meta">
-                所有外部回调均经过 1 小时消息唯一标识幂等去重屏障，避免网关超时重发导致重复立项。
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-corpid">企业 ID (CorpID)</label>
+                  <input
+                    id="input-wecom-corpid"
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="wwxxxxxxxxxxxxxxxx"
+                    value={wecomCorpId}
+                    onChange={(e) => setWecomCorpId(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-agentid">应用 AgentID</label>
+                  <input
+                    id="input-wecom-agentid"
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="1000002"
+                    value={wecomAgentId}
+                    onChange={(e) => setWecomAgentId(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="form-field">
+                <label className="form-label" htmlFor="input-wecom-secret">
+                  应用 Secret {wecomStatus?.wecom_corp_secret_configured ? `（已配置：${wecomStatus.wecom_corp_secret_masked}）` : ''}
+                </label>
+                <input
+                  id="input-wecom-secret"
+                  type="password"
+                  className="input-control mono-tabular"
+                  placeholder={wecomStatus?.wecom_corp_secret_configured ? '留空保持当前密钥不变' : '输入自建应用 Secret'}
+                  value={wecomCorpSecret}
+                  onChange={(e) => setWecomCorpSecret(e.target.value)}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-token">
+                    回调 Token {wecomStatus?.wecom_token_configured ? '（已配置）' : ''}
+                  </label>
+                  <input
+                    id="input-wecom-token"
+                    type="password"
+                    className="input-control mono-tabular"
+                    placeholder="企微后台随机生成的 Token"
+                    value={wecomToken}
+                    onChange={(e) => setWecomToken(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-aes">
+                    EncodingAESKey（43 位） {wecomStatus?.wecom_encoding_aes_key_configured ? '（已配置）' : ''}
+                  </label>
+                  <input
+                    id="input-wecom-aes"
+                    type="password"
+                    className="input-control mono-tabular"
+                    placeholder="43 位 Base64 密钥"
+                    value={wecomAesKey}
+                    onChange={(e) => setWecomAesKey(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-allow">允许的用户 ID 白名单（逗号分隔）</label>
+                  <input
+                    id="input-wecom-allow"
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="ZhangSan"
+                    value={wecomAllowedUsers}
+                    onChange={(e) => setWecomAllowedUsers(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label" htmlFor="input-wecom-default-user">默认推送目标 UserID（用于降价提醒）</label>
+                  <input
+                    id="input-wecom-default-user"
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="ZhangSan"
+                    value={wecomDefaultUser}
+                    onChange={(e) => setWecomDefaultUser(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={wecomEnabled}
+                  onChange={(e) => setWecomEnabled(e.target.checked)}
+                />
+                <span>启用企业微信主动推送（审批单、比价结果、官方支付链接、降价预警实时发往微信）</span>
+              </label>
+
+              {wecomFeedback && (
+                <div className="text-meta" style={{ color: 'var(--jade-700)', fontWeight: 600 }}>
+                  {wecomFeedback}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleSaveWeCom()}
+                >
+                  <ShieldCheck size={13} />
+                  <span>{busy ? '保存中...' : '保存企业微信配置'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-wechat"
+                  disabled={busy || !wecomStatus?.wecom_push_ready}
+                  onClick={() => void handleTestWeComPush()}
+                >
+                  <Send size={13} />
+                  <span>发送测试消息到微信</span>
+                </button>
               </div>
             </div>
           )}
@@ -300,3 +507,4 @@ export function WeChatGatewayModal({
     </div>
   )
 }
+

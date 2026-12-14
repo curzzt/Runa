@@ -65,6 +65,36 @@ class SystemConfigUpdateRequest(BaseModel):
     single_order_limit_cny: float | None = None
     approval_ttl_seconds: int | None = None
     sentinel_strict_mode: bool | None = None
+    travel_connector_mode: str | None = None
+    playwright_headless: bool | None = None
+    wecom_enabled: bool | None = None
+    wecom_corp_id: str | None = None
+    wecom_agent_id: str | None = None
+    wecom_corp_secret: str | None = None
+    wecom_token: str | None = None
+    wecom_encoding_aes_key: str | None = None
+    wecom_allowed_users: str | None = None
+    wecom_default_to_user: str | None = None
+
+
+class WeComConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    wecom_enabled: bool | None = None
+    wecom_corp_id: str | None = None
+    wecom_agent_id: str | None = None
+    wecom_corp_secret: str | None = None
+    wecom_token: str | None = None
+    wecom_encoding_aes_key: str | None = None
+    wecom_allowed_users: str | None = None
+    wecom_default_to_user: str | None = None
+
+
+class WeComTestPushRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    to_user: str | None = None
+    message: str = "【Runa Personal AI OS】企业微信双向通道联调成功！您可以直接回复自然语言指令开始使用。"
 
 
 class WeChatSendMessageRequest(BaseModel):
@@ -96,6 +126,7 @@ class PairingActionRequest(BaseModel):
 
     action: str = "GENERATE_QR"  # GENERATE_QR | CONFIRM_PAIRING | DISCONNECT
     account_alias: str = "wxid_runa_owner_01"
+
 
 
 class TaskCreateRequest(BaseModel):

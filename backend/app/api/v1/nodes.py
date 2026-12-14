@@ -175,3 +175,48 @@ async def update_node(
             message=f"未找到执行节点 {node_id}",
         )
     return await _apply_node_session_change(db, node, req)
+
+
+@router.post("/{node_id}/check-live-session")
+async def check_node_live_session(
+    node_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Probe the real isolated Playwright profile on disk and update node session status."""
+    from app.executors.browser_pool import check_platform_live_session
+
+    node = db.get(DeviceNode, node_id)
+    if node is None:
+        raise RunaAPIError(
+            status_code=404,
+            code="NODE_NOT_FOUND",
+            message=f"未找到执行节点 {node_id}",
+        )
+
+    probe = await check_platform_live_session(node.platform)
+    ts = now_cst()
+    node.session_status = probe["session_status"]
+    node.online_status = "ONLINE"
+    node.last_heartbeat_at = ts
+    node.updated_at = ts
+    meta = dict(node.metadata_json or {})
+    meta["profile_initialized"] = probe["profile_initialized"]
+    meta["profile_dir"] = probe["profile_dir"]
+    meta["last_probe_message"] = probe["message"]
+    node.metadata_json = meta
+
+    record_audit_log(
+        db,
+        actor="EXECUTOR",
+        event_type="SESSION_STATE_CHANGED",
+        decision="ALLOW" if node.session_status == "AUTHORIZED" else "REQUIRE_HUMAN",
+        severity="INFO" if node.session_status == "AUTHORIZED" else "WARN",
+        target_resource=f"node://{node.id}",
+        payload=probe,
+    )
+    db.commit()
+    db.refresh(node)
+    serialized = serialize_node(node)
+    await ws_hub.broadcast("NODE_SESSION_CHANGED", serialized)
+    return {"node": serialized, "probe": probe}
+

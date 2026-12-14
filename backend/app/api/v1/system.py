@@ -15,10 +15,16 @@ from app.database import db_manager, get_db
 from app.infra.kafka_bus import kafka_bus
 from app.infra.redis_store import redis_store
 from app.infra.xxl_executor import xxl_runtime
+from app.executors.browser_pool import playwright_availability
 from app.schemas.contracts import SystemConfigUpdateRequest
 from app.utils import now_cst, to_iso8601
 
 router = APIRouter(prefix="/system", tags=["System & Config"])
+
+
+def _playwright_health() -> dict[str, Any]:
+    return playwright_availability()
+
 
 
 @router.get("/health")
@@ -73,13 +79,15 @@ async def get_system_health() -> dict[str, Any]:
                 "fallback_ready": True,
                 "model": runtime_config.llm_model,
             },
-            "playwright": {
-                "available": True,
-                "headless": True,
-                "isolated_profiles": 4,
+            "playwright": _playwright_health(),
+            "travel_connectors": {
+                "mode": runtime_config.travel_connector_mode,
+                "platforms": ["12306", "ctrip", "fliggy", "meituan", "atour"],
             },
+            "wecom": runtime_config.to_wecom_public_dict(),
         },
     }
+
 
 
 @router.get("/config")

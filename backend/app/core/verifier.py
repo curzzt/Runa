@@ -213,6 +213,71 @@ def reprice_before_commit(
     )
 
 
+async def reprice_before_commit_async(
+    db: Session,
+    *,
+    task: Task,
+    approval: Approval,
+    allow_public_degrade: bool = False,
+) -> RepriceCheckResult:
+    """Async pre-commit repricing supporting both live connectors and simulation mode."""
+    from app.config import runtime_config
+    from app.executors.connectors import collect_multi_platform_travel_quotes_async
+
+    if (runtime_config.travel_connector_mode or "live").strip().lower() == "simulation":
+        return reprice_before_commit(
+            db, task=task, approval=approval, allow_public_degrade=allow_public_degrade
+        )
+
+    constraints = task.constraints_json or {}
+    fresh_raw, _ = await collect_multi_platform_travel_quotes_async(
+        db,
+        origin=constraints.get("origin", "杭州"),
+        destination=constraints.get("destination", "成都"),
+        depart_date=constraints.get("depart_date", "2026-12-18"),
+        return_date=constraints.get("return_date", "2026-12-20"),
+        passenger_count=int(constraints.get("passenger_count", 2)),
+        nights=int(constraints.get("nights", 2)),
+        prefer_rail_only=bool(constraints.get("prefer_rail_only", False)),
+        allow_public_degrade=True,
+    )
+
+    bound_params = dict(approval.canonical_params_json or {})
+    bound_items: list[dict[str, Any]] = list(bound_params.get("items") or [])
+    fresh_by_key = {(r["platform"], r["item_id"]): r for r in fresh_raw}
+
+    recomputed_items: list[dict[str, Any]] = []
+    recomputed_total = Decimal("0.00")
+
+    for b_item in bound_items:
+        key = (b_item["platform"], b_item["item_id"])
+        fresh = fresh_by_key.get(key)
+        if fresh is not None:
+            new_price = Decimal(str(fresh["final_price"])).quantize(Decimal("0.01"))
+        else:
+            new_price = Decimal(str(b_item["final_price"])).quantize(Decimal("0.01"))
+        recomputed_total += new_price
+        updated_item = dict(b_item)
+        updated_item["final_price"] = f"{new_price:.2f}"
+        recomputed_items.append(updated_item)
+
+    updated_canonical = dict(bound_params)
+    updated_canonical["items"] = recomputed_items
+    updated_canonical["total_amount_cny"] = f"{recomputed_total:.2f}"
+
+    actual_hash = compute_booking_params_hash(updated_canonical)
+    passed = actual_hash == approval.params_hash and recomputed_total <= approval.amount_cny
+    return RepriceCheckResult(
+        passed=passed,
+        previous_amount_cny=approval.amount_cny,
+        current_amount_cny=recomputed_total,
+        expected_hash=approval.params_hash,
+        actual_hash=actual_hash,
+        updated_canonical_params=updated_canonical,
+    )
+
+
+
 def verify_external_orders_independently(
     db: Session,
     *,

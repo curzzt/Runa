@@ -16,7 +16,25 @@ export type WorkspaceTab = 'tasks' | 'quotes' | 'sentinel' | 'nodes' | 'skills'
 
 export type GatewayMode = 'sandbox' | 'openclaw' | 'wecom'
 
-export type PlatformKey = '12306' | 'ctrip' | 'fliggy' | 'meituan'
+export type PlatformKey = '12306' | 'ctrip' | 'fliggy' | 'meituan' | 'atour'
+
+export interface WeComStatus {
+  wecom_enabled: boolean
+  wecom_corp_id: string
+  wecom_agent_id: string
+  wecom_corp_secret_configured: boolean
+  wecom_corp_secret_masked?: string | null
+  wecom_token_configured: boolean
+  wecom_encoding_aes_key_configured: boolean
+  wecom_callback_ready: boolean
+  wecom_push_ready: boolean
+  wecom_allowed_users: string[]
+  wecom_default_to_user: string
+  callback_path?: string
+  wechat_plugin_compatible?: boolean
+  checked_at?: string
+}
+
 
 export interface TaskConstraints {
   origin?: string

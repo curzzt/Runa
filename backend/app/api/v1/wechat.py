@@ -1,24 +1,28 @@
-"""WeChat Message Timeline & OpenClaw-Weixin Bridge Endpoints (/api/v1/wechat/*)."""
+"""WeChat Message Timeline, Enterprise WeChat (WeCom) & OpenClaw-Weixin Gateway Endpoints (/api/v1/wechat/*)."""
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import runtime_config, settings
 from app.core.orchestrator import (
     create_and_run_task,
     handle_approval_decision,
     parse_quick_wechat_command,
     resolve_human_takeover,
 )
-from app.database import get_db
+from app.core.sentinel import record_audit_log
+from app.database import db_manager, get_db
 from app.infra.kafka_bus import kafka_bus
 from app.infra.redis_store import redis_store
+from app.infra.wecom_client import WeComCryptoError, WeComInboundMessage, wecom_client
 from app.infra.ws_hub import ws_hub
 from app.models.entities import Approval, ChatMessage, Task
 from app.schemas.contracts import (
@@ -26,12 +30,16 @@ from app.schemas.contracts import (
     PairingActionRequest,
     RunaAPIError,
     WeChatSendMessageRequest,
+    WeComConfigUpdateRequest,
+    WeComTestPushRequest,
     serialize_chat_message,
     serialize_task_summary,
 )
 from app.utils import new_id, now_cst, to_iso8601
 
-router = APIRouter(prefix="/wechat", tags=["WeChat & OpenClaw Gateway"])
+logger = logging.getLogger("runa.wechat")
+
+router = APIRouter(prefix="/wechat", tags=["WeChat, WeCom & OpenClaw Gateway"])
 
 _WECHAT_ENUM_LABELS: dict[str, str] = {
     "CTRIP": "携程旅行",
@@ -168,7 +176,7 @@ async def post_wechat_message(
                     "task": serialize_task_summary(task) if task else None,
                 }
 
-        if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE"):
+        if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE", "HUMAN_PAYMENT_CONFIRMED"):
             waiting_task = db.scalar(
                 select(Task)
                 .where(Task.status == "WAITING_HUMAN")
@@ -178,7 +186,9 @@ async def post_wechat_message(
                 inbound.related_task_id = waiting_task.id
                 db.commit()
                 resolution = (
-                    "RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC"
+                    "PAYMENT_CONFIRMED"
+                    if cmd_kind == "HUMAN_PAYMENT_CONFIRMED"
+                    else ("RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC")
                 )
                 t_summary = await resolve_human_takeover(
                     db, task=waiting_task, resolution=resolution
@@ -221,15 +231,32 @@ async def openclaw_weixin_webhook(
     x_openclaw_token: str | None = Header(default=None, alias="X-OpenClaw-Token"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    if (
-        x_openclaw_token is not None
-        and settings.openclaw_webhook_token
-        and x_openclaw_token != settings.openclaw_webhook_token
+    # Strict token verification: never allow bypassing auth by omitting header
+    if settings.openclaw_webhook_token and (
+        not x_openclaw_token or x_openclaw_token != settings.openclaw_webhook_token
     ):
         raise RunaAPIError(
             status_code=401,
             code="INVALID_OPENCLAW_SIGNATURE",
-            message="OpenClaw-Weixin Webhook 鉴权签名不匹配。",
+            message="OpenClaw-Weixin Webhook 鉴权签名缺失或不匹配。",
+        )
+
+    allowed_users = runtime_config.wechat_allowed_users_list
+    if allowed_users and req.from_wxid not in allowed_users:
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="SENTINEL_BLOCKED",
+            decision="BLOCK",
+            severity="WARN",
+            target_resource="wechat://openclaw/webhook",
+            payload={"reason": "SENDER_NOT_IN_ALLOWLIST", "from_wxid": req.from_wxid},
+        )
+        db.commit()
+        raise RunaAPIError(
+            status_code=403,
+            code="WECHAT_SENDER_NOT_ALLOWED",
+            message="该微信发送者不在 Runa 主控白名单内，已拒绝执行。",
         )
 
     dedup_key = f"runa:wechat:dedup:{req.external_msg_id}"
@@ -467,3 +494,279 @@ async def manage_wechat_pairing(req: PairingActionRequest) -> dict[str, Any]:
         **_PAIRING_STATE,
         "last_heartbeat_at": to_iso8601(now_cst()),
     }
+
+
+# ---------------------------------------------------------------------------
+# Route A: Official Enterprise WeChat (WeCom / 企业微信自建应用) Endpoints
+# ---------------------------------------------------------------------------
+
+
+async def _process_wecom_inbound_message(
+    inbound_msg_id: str,
+    wecom_msg: WeComInboundMessage,
+) -> None:
+    """Async background processor for decrypted WeCom messages (avoids 5s WeCom callback timeout)."""
+    try:
+        with db_manager.session_scope() as db:
+            inbound = db.get(ChatMessage, inbound_msg_id)
+            text = (wecom_msg.content or "").strip()
+            from_user = wecom_msg.from_user_name
+
+            if not text:
+                await wecom_client.send_text(
+                    "已收到您的消息。目前支持文本指令（如“帮我查明天杭州去成都的高铁、机票和亚朵酒店”或“同意/拒绝”审批指令）。",
+                    to_user=from_user,
+                )
+                return
+
+            # 1. Quick approval / human-takeover commands directly from WeChat
+            quick = parse_quick_wechat_command(text)
+            if quick is not None:
+                cmd_kind, explicit_apr_id = quick
+                if cmd_kind in ("APPROVE", "REJECT"):
+                    apr = (
+                        db.get(Approval, explicit_apr_id)
+                        if explicit_apr_id
+                        else db.scalar(
+                            select(Approval)
+                            .where(Approval.status == "PENDING")
+                            .order_by(Approval.created_at.desc())
+                        )
+                    )
+                    if apr is not None:
+                        if inbound is not None:
+                            inbound.related_task_id = apr.task_id
+                            inbound.related_approval_id = apr.id
+                            db.commit()
+                        await handle_approval_decision(
+                            db,
+                            approval=apr,
+                            decision=cmd_kind,
+                            expected_params_hash=apr.params_hash,
+                            approval_nonce=apr.approval_nonce,
+                            decision_channel="WECOM",
+                            decision_by=from_user,
+                        )
+                        return
+
+                if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE", "HUMAN_PAYMENT_CONFIRMED"):
+                    waiting_task = db.scalar(
+                        select(Task)
+                        .where(Task.status == "WAITING_HUMAN")
+                        .order_by(Task.updated_at.desc())
+                    )
+                    if waiting_task is not None:
+                        if inbound is not None:
+                            inbound.related_task_id = waiting_task.id
+                            db.commit()
+                        resolution = (
+                            "PAYMENT_CONFIRMED"
+                            if cmd_kind == "HUMAN_PAYMENT_CONFIRMED"
+                            else ("RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC")
+                        )
+                        await resolve_human_takeover(
+                            db, task=waiting_task, resolution=resolution
+                        )
+                        return
+
+            # 2. Full Runa Orchestrator pipeline (outbound messages auto-push to WeCom)
+            task, _, _ = await create_and_run_task(
+                db,
+                raw_input=text,
+                source_channel="WECOM",
+                sender_id=from_user,
+                conversation_id="conv_wechat_primary",
+                emit_wechat_cards=True,
+            )
+            if inbound is not None:
+                inbound.related_task_id = task.id
+                db.commit()
+    except Exception as exc:
+        logger.exception("Error processing WeCom inbound message %s: %s", wecom_msg.msg_id, exc)
+        try:
+            await wecom_client.send_text(
+                f"【Runa 处理异常】执行您的指令时遇到错误：{str(exc)[:240]}",
+                to_user=wecom_msg.from_user_name,
+            )
+        except Exception:
+            pass
+
+
+@router.get("/wecom/callback", response_class=PlainTextResponse)
+async def wecom_callback_verify(
+    msg_signature: str = Query(...),
+    timestamp: str = Query(...),
+    nonce: str = Query(...),
+    echostr: str = Query(...),
+) -> PlainTextResponse:
+    """Official WeCom GET callback verification endpoint (decrypts and echoes echostr)."""
+    try:
+        crypto = wecom_client.get_crypto()
+        plaintext = crypto.decrypt(
+            msg_signature=msg_signature,
+            timestamp=timestamp,
+            nonce=nonce,
+            msg_encrypt=echostr,
+        )
+        return PlainTextResponse(content=plaintext, status_code=200)
+    except WeComCryptoError as exc:
+        raise RunaAPIError(
+            status_code=403,
+            code="WECOM_SIGNATURE_INVALID",
+            message=str(exc),
+        ) from exc
+
+
+@router.post("/wecom/callback", response_class=PlainTextResponse)
+async def wecom_callback_receive(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    msg_signature: str = Query(...),
+    timestamp: str = Query(...),
+    nonce: str = Query(...),
+    db: Session = Depends(get_db),
+) -> PlainTextResponse:
+    """Official WeCom POST encrypted XML message callback (returns 'success' immediately)."""
+    raw_body = (await request.body()).decode("utf-8", errors="ignore")
+    try:
+        crypto = wecom_client.get_crypto()
+        wecom_msg = crypto.decrypt_xml_envelope(
+            msg_signature=msg_signature,
+            timestamp=timestamp,
+            nonce=nonce,
+            raw_xml=raw_body,
+        )
+    except WeComCryptoError as exc:
+        raise RunaAPIError(
+            status_code=403,
+            code="WECOM_DECRYPT_FAILED",
+            message=str(exc),
+        ) from exc
+
+    # Ignore non-message system events (e.g. enter_agent) gracefully
+    if wecom_msg.msg_type == "event" and not wecom_msg.content:
+        return PlainTextResponse(content="success", status_code=200)
+
+    # Sender allowlist enforcement
+    if not wecom_client.is_user_allowed(wecom_msg.from_user_name):
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="SENTINEL_BLOCKED",
+            decision="BLOCK",
+            severity="WARN",
+            target_resource="wechat://wecom/callback",
+            payload={
+                "reason": "WECOM_SENDER_NOT_IN_ALLOWLIST",
+                "from_user": wecom_msg.from_user_name,
+            },
+        )
+        db.commit()
+        return PlainTextResponse(content="success", status_code=200)
+
+    # Redis + DB deduplication against WeCom 5s retry redeliveries
+    dedup_key = f"runa:wecom:dedup:{wecom_msg.msg_id}"
+    is_new = await redis_store.set_nx_ex(dedup_key, "1", 3600)
+    existing_msg = db.scalar(
+        select(ChatMessage).where(ChatMessage.external_msg_id == wecom_msg.msg_id)
+    )
+    if not is_new or existing_msg is not None:
+        return PlainTextResponse(content="success", status_code=200)
+
+    # Auto-record default target user if not explicitly configured yet
+    if not runtime_config.wecom_default_to_user and wecom_msg.from_user_name:
+        runtime_config.wecom_default_to_user = wecom_msg.from_user_name
+
+    inbound = ChatMessage(
+        id=new_id("msg"),
+        conversation_id="conv_wechat_primary",
+        channel="WECOM",
+        direction="INBOUND",
+        sender_id=wecom_msg.from_user_name,
+        msg_type="TEXT",
+        content=wecom_msg.content or f"[{wecom_msg.msg_type}]",
+        external_msg_id=wecom_msg.msg_id,
+        created_at=now_cst(),
+    )
+    db.add(inbound)
+    db.commit()
+
+    await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
+    await kafka_bus.publish(
+        "runa.inbound.messages",
+        "WECOM_MESSAGE_RECEIVED",
+        {
+            "message_id": inbound.id,
+            "external_msg_id": wecom_msg.msg_id,
+            "sender_id": wecom_msg.from_user_name,
+            "content": wecom_msg.content,
+            "received_at": to_iso8601(now_cst()),
+        },
+        partition_key=wecom_msg.from_user_name,
+    )
+
+    background_tasks.add_task(_process_wecom_inbound_message, inbound.id, wecom_msg)
+    return PlainTextResponse(content="success", status_code=200)
+
+
+@router.get("/wecom/status")
+async def get_wecom_status() -> dict[str, Any]:
+    """Return masked Enterprise WeChat (WeCom) configuration and readiness status."""
+    return {
+        **runtime_config.to_wecom_public_dict(),
+        "callback_path": "/api/v1/wechat/wecom/callback",
+        "wechat_plugin_compatible": True,
+        "checked_at": to_iso8601(now_cst()),
+    }
+
+
+@router.put("/wecom/config")
+async def update_wecom_config(
+    req: WeComConfigUpdateRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Hot-update Enterprise WeChat (WeCom) parameters (secrets are strictly masked)."""
+    updates = req.model_dump(exclude_none=True)
+    runtime_config.update(updates)
+    wecom_client.clear_token_cache()
+    record_audit_log(
+        db,
+        actor="USER_WECHAT",
+        event_type="SENTINEL_ALLOWED",
+        decision="ALLOW",
+        severity="INFO",
+        target_resource="wechat://wecom/config",
+        payload={
+            "wecom_enabled": runtime_config.wecom_enabled,
+            "wecom_corp_id": runtime_config.wecom_corp_id,
+            "wecom_agent_id": runtime_config.wecom_agent_id,
+            "wecom_callback_ready": wecom_client.is_callback_configured,
+            "wecom_push_ready": wecom_client.is_push_configured,
+        },
+    )
+    db.commit()
+    return {
+        **runtime_config.to_wecom_public_dict(),
+        "callback_path": "/api/v1/wechat/wecom/callback",
+    }
+
+
+@router.post("/wecom/test-push")
+async def test_wecom_push(req: WeComTestPushRequest) -> dict[str, Any]:
+    """Send a live test message through WeCom API to verify personal WeChat receipt."""
+    if not wecom_client.is_push_configured:
+        raise RunaAPIError(
+            status_code=400,
+            code="WECOM_NOT_CONFIGURED",
+            message="企业微信推送未启用或缺少 CorpID / AgentID / CorpSecret，请先保存配置。",
+        )
+    result = await wecom_client.send_text(req.message, to_user=req.to_user)
+    if not result.get("sent"):
+        raise RunaAPIError(
+            status_code=502,
+            code="WECOM_PUSH_FAILED",
+            message=f"企业微信推送失败：{result.get('wecom_response') or result.get('reason')}",
+            details=result,
+        )
+    return result
+

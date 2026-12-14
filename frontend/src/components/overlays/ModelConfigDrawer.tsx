@@ -42,10 +42,10 @@ function ModelConfigDrawerPanel({
     deriveInitialEngine(config),
   )
   const [baseUrl, setBaseUrl] = useState(
-    () => config?.llm_base_url || 'https://api.openai.com/v1',
+    () => config?.llm_base_url || 'https://api.deepseek.com/v1',
   )
   const [modelName, setModelName] = useState(
-    () => config?.llm_model || 'gpt-4o-mini',
+    () => config?.llm_model || 'deepseek-flash',
   )
   const [apiKey, setApiKey] = useState('')
   const [saving, setSaving] = useState(false)
@@ -109,7 +109,7 @@ function ModelConfigDrawerPanel({
           <div>
             <h2 className="text-view-title">可替换模型引擎与运行时配置</h2>
             <p className="text-meta">
-              业务状态机、Sentinel 护盾与 Skill 资产完全解耦，零单一模型锁定
+              默认接入最新 DeepSeek V4.1 Flash（deepseek-flash），零单一模型锁定
             </p>
           </div>
           <button
@@ -159,17 +159,42 @@ function ModelConfigDrawerPanel({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="text-card-title">
                   <KeyRound size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                  通用兼容云端大模型接口（支持 DeepSeek / 通义千问 / OpenAI 等）
+                  DeepSeek 最新模型 / 通用兼容云端大模型接口
                 </span>
                 {engineType === 'openai' && <CheckCircle2 size={15} className="ink-jade" />}
               </div>
               <span className="text-meta">
-                接入任意兼容大模型服务驱动开放式意图规划；当上游超时或限流时自动无损降级至本地确定性引擎。
+                默认预填 DeepSeek-V4.1-Flash-1214（deepseek-flash），支持一键切换 deepseek-v4-pro、通义千问或 OpenAI。
               </span>
             </button>
           </div>
 
           <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => {
+                  setEngineType('openai')
+                  setBaseUrl('https://api.deepseek.com/v1')
+                  setModelName('deepseek-flash')
+                }}
+              >
+                DeepSeek V4.1 Flash（最新推荐）
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => {
+                  setEngineType('openai')
+                  setBaseUrl('https://api.deepseek.com/v1')
+                  setModelName('deepseek-v4-pro')
+                }}
+              >
+                DeepSeek V4 Pro（深度推理）
+              </button>
+            </div>
+
             <div className="form-field">
               <label className="form-label" htmlFor="input-llm-base-url">
                 大模型服务接口地址
@@ -178,7 +203,7 @@ function ModelConfigDrawerPanel({
                 id="input-llm-base-url"
                 type="url"
                 className="input-control mono-tabular"
-                placeholder="https://api.openai.com/v1"
+                placeholder="https://api.deepseek.com/v1"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
               />
@@ -195,7 +220,7 @@ function ModelConfigDrawerPanel({
                 placeholder={
                   config?.llm_api_key_configured
                     ? `已配置（密钥已脱敏隐藏）— 留空保持不变`
-                    : '请输入大模型接口密钥...'
+                    : '请输入 DeepSeek API Key (sk-...)...'
                 }
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
@@ -210,7 +235,7 @@ function ModelConfigDrawerPanel({
                 id="input-llm-model-name"
                 type="text"
                 className="input-control mono-tabular"
-                placeholder="deepseek-chat / gpt-4o-mini / qwen-plus"
+                placeholder="deepseek-flash / deepseek-v4-pro / qwen-max"
                 value={modelName}
                 onChange={(e) => setModelName(e.target.value)}
               />

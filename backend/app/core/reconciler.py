@@ -227,6 +227,15 @@ async def reconcile_unknown_outcome_task(
 
     await ws_hub.broadcast("ORDER_STATUS_CHANGED", {"task_id": task.id, "orders": [serialize_external_order(o) for o in orders]})
     await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(receipt_msg))
+    from app.infra.wecom_client import wecom_client
+
+    if wecom_client.is_push_configured:
+        await wecom_client.push_runa_outbound_message(
+            msg_type="ORDER_RECEIPT_CARD",
+            content=receipt_msg.content,
+            card_payload=receipt_card_payload,
+            to_user=task.sender_id if task.source_channel == "WECOM" else None,
+        )
     await ws_hub.broadcast(
         "TASK_STATE_CHANGED",
         {

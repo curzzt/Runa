@@ -16,6 +16,7 @@ import type {
   TaskDetail,
   TaskSummary,
   WeChatPairingStatus,
+  WeComStatus,
 } from '../types/runa'
 
 export class ApiError extends Error {
@@ -125,8 +126,8 @@ export const runaApi = {
       try {
         const body: Record<string, unknown> = {
           planner_mode: mode,
-          llm_base_url: payload.llm_base_url.trim() || 'https://api.openai.com/v1',
-          llm_model: payload.llm_model.trim() || 'gpt-4o-mini',
+          llm_base_url: payload.llm_base_url.trim() || 'https://api.deepseek.com/v1',
+          llm_model: payload.llm_model.trim() || 'deepseek-flash',
         }
         if (payload.engineType === 'builtin') {
           body.llm_api_key = ''
@@ -187,6 +188,36 @@ export const runaApi = {
     return requestJson<WeChatPairingStatus>('/api/v1/wechat/pairing', {
       method: 'POST',
       body: JSON.stringify({ action, account_alias }),
+    })
+  },
+
+  async getWeComStatus(): Promise<WeComStatus> {
+    return requestJson<WeComStatus>('/api/v1/wechat/wecom/status')
+  },
+
+  async updateWeComConfig(payload: {
+    wecom_enabled?: boolean
+    wecom_corp_id?: string
+    wecom_agent_id?: string
+    wecom_corp_secret?: string
+    wecom_token?: string
+    wecom_encoding_aes_key?: string
+    wecom_allowed_users?: string
+    wecom_default_to_user?: string
+  }): Promise<WeComStatus> {
+    return requestJson<WeComStatus>('/api/v1/wechat/wecom/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async testWeComPush(payload?: {
+    to_user?: string
+    message?: string
+  }): Promise<{ sent: boolean; to_user?: string; chunks?: number }> {
+    return requestJson('/api/v1/wechat/wecom/test-push', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     })
   },
 

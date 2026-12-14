@@ -1,0 +1,438 @@
+"""Comprehensive tests for Route A (Enterprise WeChat / WeCom) & Real 5-Platform Live Travel Connectors."""
+
+from __future__ import annotations
+
+import base64
+import os
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.config import runtime_config, settings
+from app.database import db_manager
+from app.executors.browser_pool import detect_auth_or_captcha_wall
+from app.executors.live_connectors import (
+    build_official_checkout_url,
+    extract_flights_from_xhr_payloads,
+    extract_hotels_from_xhr_payloads,
+    extract_quotes_from_dom_text,
+    parse_12306_left_ticket_rows,
+    parse_12306_station_js,
+)
+from app.infra.kafka_bus import kafka_bus
+from app.infra.redis_store import redis_store
+from app.infra.wecom_client import WeComCrypto, WeComCryptoError
+from app.main import app
+from app.utils import now_cst
+
+TEST_CORP_ID = "wwtestcorp001"
+TEST_TOKEN = "runa_wecom_callback_token"
+TEST_AES_KEY = base64.b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+
+
+@pytest.fixture()
+async def live_client(tmp_path: Path):
+    test_db_path = tmp_path / "runa_live_test.db"
+    db_manager.configure(f"sqlite:///{test_db_path}")
+    db_manager.ensure_ready_and_seed()
+    runtime_config.update(
+        {
+            "planner_mode": "auto",
+            "llm_api_key": "",
+            "default_budget_limit_cny": 4000.00,
+            "travel_connector_mode": "live",
+            "wecom_enabled": True,
+            "wecom_corp_id": TEST_CORP_ID,
+            "wecom_agent_id": "1000002",
+            "wecom_corp_secret": "wecom_super_secret_9988",
+            "wecom_token": TEST_TOKEN,
+            "wecom_encoding_aes_key": TEST_AES_KEY,
+            "wecom_allowed_users": "owner_zhang",
+            "wecom_default_to_user": "owner_zhang",
+            "wechat_allowed_users": "wxid_runa_owner_01",
+        }
+    )
+    await redis_store.start(force_memory=True)
+    await kafka_bus.start(force_memory=True)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        yield ac
+
+    await kafka_bus.stop()
+    await redis_store.stop()
+
+
+def test_wecom_crypto_roundtrip_and_tamper_guards() -> None:
+    crypto = WeComCrypto(
+        token=TEST_TOKEN,
+        encoding_aes_key=TEST_AES_KEY,
+        corp_id=TEST_CORP_ID,
+    )
+    ts = "1734166500"
+    nonce = "nonce12345"
+    encrypted, sig = crypto.encrypt("hello_wecom_echostr_42", timestamp=ts, nonce=nonce)
+
+    assert crypto.decrypt(sig, ts, nonce, encrypted) == "hello_wecom_echostr_42"
+
+    # Tampered signature must fail
+    with pytest.raises(WeComCryptoError):
+        crypto.decrypt("0" * 40, ts, nonce, encrypted)
+
+    # Wrong CorpID must fail
+    wrong_corp_crypto = WeComCrypto(
+        token=TEST_TOKEN,
+        encoding_aes_key=TEST_AES_KEY,
+        corp_id="ww_wrong_corp",
+    )
+    with pytest.raises(WeComCryptoError):
+        wrong_corp_crypto.decrypt(sig, ts, nonce, encrypted)
+
+
+async def test_wecom_callback_verify_receive_dedup_and_push(live_client: AsyncClient) -> None:
+    crypto = WeComCrypto(
+        token=TEST_TOKEN,
+        encoding_aes_key=TEST_AES_KEY,
+        corp_id=TEST_CORP_ID,
+    )
+    ts = "1734166600"
+    nonce = "abc987"
+    echostr_enc, sig = crypto.encrypt("verify_ok_998877", timestamp=ts, nonce=nonce)
+
+    # 1. Official GET callback URL verification
+    r_ver = await live_client.get(
+        "/api/v1/wechat/wecom/callback",
+        params={
+            "msg_signature": sig,
+            "timestamp": ts,
+            "nonce": nonce,
+            "echostr": echostr_enc,
+        },
+    )
+    assert r_ver.status_code == 200
+    assert r_ver.text == "verify_ok_998877"
+
+    # 2. Check masked WeCom status (secret must never leak)
+    r_st = await live_client.get("/api/v1/wechat/wecom/status")
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert st["wecom_callback_ready"] is True
+    assert st["wecom_push_ready"] is True
+    assert "wecom_super_secret" not in r_st.text
+
+    # 3. Encrypted POST message from allowed user -> processes and pushes outbound reply to WeCom
+    inner_xml = (
+        f"<xml><ToUserName><![CDATA[{TEST_CORP_ID}]]></ToUserName>"
+        f"<FromUserName><![CDATA[owner_zhang]]></FromUserName>"
+        f"<CreateTime>1734166601</CreateTime>"
+        f"<MsgType><![CDATA[text]]></MsgType>"
+        f"<Content><![CDATA[你好，介绍一下你能做什么]]></Content>"
+        f"<MsgId>wecom_msg_001</MsgId>"
+        f"<AgentID>1000002</AgentID></xml>"
+    )
+    msg_enc, msg_sig = crypto.encrypt(inner_xml, timestamp=ts, nonce=nonce)
+    outer_xml = f"<xml><ToUserName><![CDATA[{TEST_CORP_ID}]]></ToUserName><Encrypt><![CDATA[{msg_enc}]]></Encrypt></xml>"
+
+    pushed: list[dict[str, Any]] = []
+
+    async def _fake_push(**kwargs: Any) -> dict[str, Any]:
+        pushed.append(kwargs)
+        return {"sent": True, "to_user": kwargs.get("to_user")}
+
+    with patch("app.infra.wecom_client.wecom_client.push_runa_outbound_message", side_effect=_fake_push):
+        r_post = await live_client.post(
+            "/api/v1/wechat/wecom/callback",
+            params={"msg_signature": msg_sig, "timestamp": ts, "nonce": nonce},
+            content=outer_xml.encode("utf-8"),
+            headers={"Content-Type": "application/xml"},
+        )
+        assert r_post.status_code == 200
+        assert r_post.text == "success"
+
+        # Duplicate MsgId must be deduplicated cleanly
+        r_dup = await live_client.post(
+            "/api/v1/wechat/wecom/callback",
+            params={"msg_signature": msg_sig, "timestamp": ts, "nonce": nonce},
+            content=outer_xml.encode("utf-8"),
+            headers={"Content-Type": "application/xml"},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.text == "success"
+
+    assert len(pushed) == 1
+    assert pushed[0]["to_user"] == "owner_zhang"
+    assert "Runa" in pushed[0]["content"]
+
+    # 4. Unauthorized sender must be blocked and logged
+    unauth_xml = (
+        f"<xml><ToUserName><![CDATA[{TEST_CORP_ID}]]></ToUserName>"
+        f"<FromUserName><![CDATA[stranger_999]]></FromUserName>"
+        f"<CreateTime>1734166602</CreateTime>"
+        f"<MsgType><![CDATA[text]]></MsgType>"
+        f"<Content><![CDATA[帮我订机票]]></Content>"
+        f"<MsgId>wecom_msg_002</MsgId>"
+        f"<AgentID>1000002</AgentID></xml>"
+    )
+    u_enc, u_sig = crypto.encrypt(unauth_xml, timestamp=ts, nonce=nonce)
+    u_outer = f"<xml><Encrypt><![CDATA[{u_enc}]]></Encrypt></xml>"
+    r_unauth = await live_client.post(
+        "/api/v1/wechat/wecom/callback",
+        params={"msg_signature": u_sig, "timestamp": ts, "nonce": nonce},
+        content=u_outer.encode("utf-8"),
+    )
+    assert r_unauth.status_code == 200
+    logs = (await live_client.get("/api/v1/audit-logs?limit=20")).json()
+    log_items = logs if isinstance(logs, list) else logs.get("logs", [])
+    assert any(
+        (l.get("redacted_payload_json") or {}).get("reason") == "WECOM_SENDER_NOT_IN_ALLOWLIST"
+        for l in log_items
+    )
+
+
+async def test_openclaw_webhook_enforces_token_and_allowlist(live_client: AsyncClient) -> None:
+    payload = {
+        "event": "message.receive",
+        "external_msg_id": "oc_sec_test_1",
+        "from_wxid": "wxid_runa_owner_01",
+        "msg_type": "text",
+        "text": "你好",
+    }
+    # Missing X-OpenClaw-Token header must now be strictly rejected (401)
+    r_no_tok = await live_client.post("/api/v1/wechat/openclaw/webhook", json=payload)
+    assert r_no_tok.status_code == 401
+
+    # Non-allowlisted sender with valid token must be rejected (403)
+    r_bad_user = await live_client.post(
+        "/api/v1/wechat/openclaw/webhook",
+        headers={"X-OpenClaw-Token": settings.openclaw_webhook_token},
+        json={**payload, "external_msg_id": "oc_sec_test_2", "from_wxid": "wxid_stranger"},
+    )
+    assert r_bad_user.status_code == 403
+
+
+def test_real_12306_station_and_left_ticket_parsers() -> None:
+    sample_js = "var station_names ='@bjb|北京北|VAP|beijingbei|bjb|0@hzd|杭州东|HGH|hangzhoudong|hzd|1@cdd|成都东|ICW|chengdudong|cdd|2';"
+    stations = parse_12306_station_js(sample_js)
+    assert stations["杭州东"] == "HGH"
+    assert stations["成都东"] == "ICW"
+
+    # Official 36+ field 12306 pipe-delimited row
+    fields = [""] * 38
+    fields[2] = "5l000G218901"
+    fields[3] = "G2189"
+    fields[6] = "HGH"
+    fields[7] = "ICW"
+    fields[8] = "08:15"
+    fields[9] = "19:33"
+    fields[10] = "11:18"
+    fields[11] = "Y"
+    fields[16] = "01"
+    fields[17] = "18"
+    fields[30] = "14"  # 二等座
+    fields[35] = "O9M"
+    rows = parse_12306_left_ticket_rows(
+        ["|".join(fields)],
+        {"HGH": "杭州东", "ICW": "成都东"},
+        depart_date="2026-12-18",
+    )
+    assert len(rows) == 1
+    assert rows[0]["train_code"] == "G2189"
+    assert rows[0]["seat_label"] == "二等座"
+    assert rows[0]["remaining_stock"] == 14
+    assert rows[0]["duration_minutes"] == 678
+
+
+def test_real_xhr_dom_extractors_and_captcha_wall_detection() -> None:
+    # Flight XHR extraction (Ctrip/Fliggy)
+    flight_payload = {
+        "data": {
+            "flightItineraryList": [
+                {
+                    "flightNumber": "3U8926",
+                    "airlineName": "四川航空",
+                    "lowestPrice": 680,
+                    "tax": 70,
+                    "departureDate": "2026-12-18 19:35",
+                    "arrivalDate": "2026-12-18 22:40",
+                    "seatCount": 5,
+                }
+            ]
+        }
+    }
+    flights = extract_flights_from_xhr_payloads(
+        [flight_payload],
+        platform="ctrip",
+        origin="杭州",
+        destination="成都",
+        depart_date="2026-12-18",
+        leg="outbound",
+        passenger_count=2,
+        source_url="https://flights.ctrip.com/online/list/oneway-hgh-ctu?depdate=2026-12-18",
+        is_authorized=True,
+    )
+    assert len(flights) == 1
+    assert flights[0]["final_price"] == Decimal("1500.00")  # (680 + 70) * 2
+    assert flights[0]["platform"] == "ctrip"
+
+    # Atour Official Hotel XHR extraction
+    atour_payload = {
+        "data": {
+            "hotelList": [
+                {
+                    "hotelId": "51010401",
+                    "hotelName": "成都春熙路太古里亚朵S酒店",
+                    "roomTypeName": "几木高级大床房",
+                    "memberPrice": 368,
+                }
+            ]
+        }
+    }
+    hotels = extract_hotels_from_xhr_payloads(
+        [atour_payload],
+        platform="atour",
+        destination="成都",
+        check_in="2026-12-18",
+        check_out="2026-12-20",
+        nights=2,
+        passenger_count=2,
+        source_url="https://www.yaduo.com/hotel/list?cityName=%E6%88%90%E9%83%BD",
+        is_authorized=True,
+    )
+    assert len(hotels) == 1
+    assert hotels[0]["platform"] == "atour"
+    assert hotels[0]["final_price"] == Decimal("736.00")  # 368 * 2 nights
+
+    # DOM fallback extraction (Meituan)
+    dom_quotes = extract_quotes_from_dom_text(
+        "成都太古里亚朵S酒店\n距离春熙路200米\n¥399 起",
+        platform="meituan",
+        item_type="hotel",
+        origin="杭州",
+        destination="成都",
+        depart_date="2026-12-18",
+        return_date="2026-12-20",
+        nights=2,
+        passenger_count=2,
+        source_url="https://hotel.meituan.com/chengdu/",
+        is_authorized=False,
+    )
+    assert len(dom_quotes) == 1
+    assert dom_quotes[0]["final_price"] == Decimal("798.00")
+
+    # CAPTCHA / Login wall detection (never bypasses)
+    wall = detect_auth_or_captcha_wall("https://sec.ctrip.com/captcha?verify=1", "安全验证", "请按住滑块完成验证")
+    assert wall.detected is True
+    assert wall.kind == "CAPTCHA_REQUIRED"
+
+    # Official checkout deep link builder
+    atour_url = build_official_checkout_url(
+        platform="atour",
+        item_type="hotel",
+        origin="杭州",
+        destination="成都",
+        depart_date="2026-12-18",
+        return_date="2026-12-20",
+        passenger_count=2,
+    )
+    assert "yaduo.com" in atour_url
+
+
+async def test_live_mode_real_quotes_and_official_checkout_handoff_no_fake_orders(
+    live_client: AsyncClient,
+) -> None:
+    """In LIVE mode, approving an order must NEVER fabricate fake external_order_no;
+    it hands off official checkout links to WAITING_HUMAN and completes on user confirmation.
+    """
+    ts = now_cst()
+    mock_live_quotes = [
+        {
+            "platform": "12306",
+            "source_url": "https://kyfw.12306.cn/otn/leftTicket/init",
+            "access_tier": "PUBLIC_API",
+            "account_label": "12306 官方实时接口",
+            "observed_at": ts,
+            "item_type": "train",
+            "item_id": "G2189_20261218_2ND_2PAX",
+            "title": "12306 G2189 杭州东→成都东 (08:15-19:33 · 二等座 · 2成人)",
+            "specification": {"leg": "outbound", "passenger_count": 2, "depart_date": "2026-12-18"},
+            "listed_price": Decimal("1364.00"),
+            "taxes_and_fees": Decimal("0.00"),
+            "final_price": Decimal("1364.00"),
+            "availability": "available",
+            "remaining_stock": 12,
+            "discount_conditions": ["12306 官方实时直出"],
+            "cancellation_terms": "按 12306 退票规则",
+            "evidence_ref": "evd_12306_live_abc123",
+        },
+        {
+            "platform": "atour",
+            "source_url": "https://www.yaduo.com/hotel/list",
+            "access_tier": "AUTHORIZED_SESSION",
+            "account_label": "ATOUR 隔离浏览器会员授权态",
+            "observed_at": ts,
+            "item_type": "hotel",
+            "item_id": "HTL_ATOUR_5101_2N",
+            "title": "成都春熙路太古里亚朵S酒店 · 几木大床房 (2晚/1间)",
+            "specification": {"leg": "hotel", "passenger_count": 2, "check_in_date": "2026-12-18"},
+            "listed_price": Decimal("736.00"),
+            "taxes_and_fees": Decimal("0.00"),
+            "final_price": Decimal("736.00"),
+            "availability": "available",
+            "remaining_stock": 3,
+            "discount_conditions": ["亚朵官方会员直订价"],
+            "cancellation_terms": "入住当日18:00前免费取消",
+            "evidence_ref": "evd_atour_live_def456",
+        },
+    ]
+
+    with (
+        patch(
+            "app.executors.live_connectors.collect_live_multi_platform_quotes",
+            new=AsyncMock(return_value=(mock_live_quotes, ["飞猪旅行：未登录"], None)),
+        ),
+        patch(
+            "app.infra.wecom_client.wecom_client.push_runa_outbound_message",
+            new=AsyncMock(return_value={"sent": True}),
+        ),
+    ):
+        r_create = await live_client.post(
+            "/api/v1/tasks",
+            json={
+                "raw_input": "帮我查周五杭州去成都双人高铁和亚朵酒店，预算3000元，确认后下单",
+                "budget_limit_cny": 3000.0,
+            },
+        )
+        assert r_create.status_code == 201
+        task = r_create.json()
+        assert task["status"] == "WAITING_APPROVAL"
+        assert task["total_estimated_cny"] == 2100.0
+        apr = task["approvals"][0]
+
+        # Approve -> must hand off to WAITING_HUMAN with real official checkout URLs, NOT fake order numbers
+        r_apr = await live_client.post(
+            f"/api/v1/approvals/{apr['id']}/decide",
+            json={
+                "decision": "APPROVE",
+                "expected_params_hash": apr["params_hash"],
+                "approval_nonce": apr["approval_nonce"],
+            },
+        )
+        assert r_apr.status_code == 200
+        dec = r_apr.json()
+        assert dec["mode"] == "LIVE_OFFICIAL_HANDOFF"
+        assert dec["task_status"] == "WAITING_HUMAN"
+        assert len(dec["checkout_urls"]) == 2
+        assert all(o["external_order_no"] is None for o in dec["external_orders"])
+        assert all(o["status"] == "PENDING_USER_PAYMENT" for o in dec["external_orders"])
+
+        # User confirms native checkout completion -> task finishes cleanly
+        r_fin = await live_client.post(
+            f"/api/v1/tasks/{task['id']}/human-resolve",
+            json={"resolution": "PAYMENT_CONFIRMED", "note": "E98765432"},
+        )
+        assert r_fin.status_code == 200
+        assert r_fin.json()["status"] == "SUCCEEDED"

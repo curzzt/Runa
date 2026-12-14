@@ -33,6 +33,9 @@ async def client(tmp_path: Path):
             "default_budget_limit_cny": 4000.00,
             "approval_ttl_seconds": 900,
             "sentinel_strict_mode": True,
+            "travel_connector_mode": "simulation",
+            "wecom_enabled": False,
+            "wechat_allowed_users": "",
         }
     )
     await redis_store.start(force_memory=True)
@@ -81,17 +84,18 @@ async def test_01_system_health_masked_config_and_seed_inventory(client: AsyncCl
         json={"planner_mode": "auto", "llm_api_key": "", "default_budget_limit_cny": 4000.0},
     )
 
-    # 3. Verify 8 seeded device_nodes (4 BROWSER_PROFILE + 4 EXECUTION_NODE)
+    # 3. Verify 9 seeded device_nodes (5 BROWSER_PROFILE incl. Atour + 4 EXECUTION_NODE)
     r_nodes = await client.get("/api/v1/nodes")
     assert r_nodes.status_code == 200
     nodes = r_nodes.json()
-    assert len(nodes) == 8
+    assert len(nodes) == 9
     node_ids = {n["id"] for n in nodes}
     expected_ids = {
         "nde_browser_12306",
         "nde_browser_ctrip",
         "nde_browser_fliggy",
         "nde_browser_meituan",
+        "nde_browser_atour",
         "nde_gateway_wechat",
         "nde_runtime_playwright",
         "nde_desktop_macos",

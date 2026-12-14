@@ -23,21 +23,23 @@ from app.core.sentinel import (
 from app.core.state_machine import build_idempotency_key, transition_task_atomic
 from app.core.tool_router import route_tool
 from app.core.verifier import (
-    reprice_before_commit,
+    reprice_before_commit_async,
     verify_and_optimize_quotes,
     verify_external_orders_independently,
 )
 from app.executors.connectors import (
-     PLATFORM_NODE_IDS,
+    PLATFORM_NODE_IDS,
     SessionTakeoverRequiredError,
     UpstreamSubmissionTimeoutError,
-    collect_multi_platform_travel_quotes,
-    probe_monitor_lowest_quote,
+    collect_multi_platform_travel_quotes_async,
+    probe_monitor_lowest_quote_async,
     upstream_ledger,
 )
+from app.executors.live_connectors import build_official_checkout_url
 from app.executors.live_probe import fetch_external_webpage, probe_destination_weather
 from app.infra.kafka_bus import kafka_bus
 from app.infra.redis_store import redis_store
+from app.infra.wecom_client import wecom_client
 from app.infra.ws_hub import ws_hub
 from app.models.entities import (
     Approval,
@@ -80,6 +82,7 @@ async def _emit_wechat_message(
     direction: str = "OUTBOUND",
     sender_id: str = "runa_agent_os",
     external_msg_id: str | None = None,
+    push_to_user: str | None = None,
 ) -> ChatMessage:
     msg = ChatMessage(
         id=new_id("msg"),
@@ -98,7 +101,22 @@ async def _emit_wechat_message(
     db.add(msg)
     db.flush()
     await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(msg))
+
+    # Automatically push outbound replies, quotes, approvals, receipts & alerts to WeCom -> Personal WeChat
+    if direction == "OUTBOUND" and wecom_client.is_push_configured and msg_type != "PROGRESS_CARD":
+        target_user = push_to_user
+        if not target_user and task_id:
+            t = db.get(Task, task_id)
+            if t is not None and t.source_channel == "WECOM" and t.sender_id:
+                target_user = t.sender_id
+        await wecom_client.push_runa_outbound_message(
+            msg_type=msg_type,
+            content=content,
+            card_payload=card_payload,
+            to_user=target_user,
+        )
     return msg
+
 
 
 def _update_approval_cards_in_chat(
@@ -366,7 +384,7 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
     insight_suffix = f"\n智能规划建议：{insight}" if insight else ""
     text = (
         f"已收到您的 {orig}↔{dest} {pax}人出行任务（预算上限 ¥{bgt:,.2f}），"
-        f"正在探测目的地实时天气并并行核查 12306、携程会员、飞猪、美团同规格实时报价...{insight_suffix}"
+        f"正在探测目的地实时天气并并行核查 12306、携程、飞猪、美团与亚朵官方同规格实时报价...{insight_suffix}"
     )
     return text, {
         "task_id": task.id,
@@ -374,7 +392,7 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
         "status": "PLANNING",
         "stage": "MULTI_PLATFORM_PARITY",
         "constraints": c,
-        "channels": ["12306", "ctrip", "fliggy", "meituan"],
+        "channels": ["12306", "ctrip", "fliggy", "meituan", "atour"],
         "budget_limit_cny": bgt,
         "progress_percent": 20,
         "summary": text,
@@ -689,35 +707,49 @@ async def _execute_monitor_creation_pipeline(
 
     # Initial baseline probe
     stp_probe = _find_step(task, "initial_baseline_probe")
-    raw_q = probe_monitor_lowest_quote(
+    depart_date_str = str(c.get("depart_date", "2026-12-18"))
+    raw_q = await probe_monitor_lowest_quote_async(
         origin=origin,
         destination=destination,
+        depart_date=depart_date_str,
         item_type=item_type,
         threshold_cny=threshold,
         passenger_count=1,
         platforms=platforms,
         trigger_flash_drop=False,
     )
-    quote = PriceQuote(
-        id=new_id("qte"),
-        task_id=task.id,
-        step_id=stp_probe.id if stp_probe else None,
-        verification_status="verified",
-        is_recommended=True,
-        created_at=ts,
-        **raw_q,
-    )
-    db.add(quote)
+    quote: PriceQuote | None = None
+    if raw_q is not None:
+        quote = PriceQuote(
+            id=new_id("qte"),
+            task_id=task.id,
+            step_id=stp_probe.id if stp_probe else None,
+            verification_status="verified",
+            is_recommended=True,
+            created_at=ts,
+            **raw_q,
+        )
+        db.add(quote)
+        monitor.last_observed_price_cny = quote.final_price
+        monitor.last_result_json = {
+            "quote_id": quote.id,
+            "platform": quote.platform,
+            "observed_price_cny": float(quote.final_price or 0),
+            "threshold_cny": float(threshold),
+            "hit": bool(quote.final_price is not None and quote.final_price <= threshold),
+        }
+    else:
+        monitor.last_result_json = {
+            "quote_id": None,
+            "platform": platforms[0] if platforms else None,
+            "observed_price_cny": None,
+            "threshold_cny": float(threshold),
+            "hit": False,
+            "note": "首次实时探测未获取到公开报价，XXL-Job 将按计划持续巡检。",
+        }
+
     monitor.last_run_at = ts
-    monitor.last_observed_price_cny = quote.final_price
     monitor.run_count = 1
-    monitor.last_result_json = {
-        "quote_id": quote.id,
-        "platform": quote.platform,
-        "observed_price_cny": float(quote.final_price or 0),
-        "threshold_cny": float(threshold),
-        "hit": bool(quote.final_price is not None and quote.final_price <= threshold),
-    }
     db.flush()
 
     if stp_probe:
@@ -726,12 +758,12 @@ async def _execute_monitor_creation_pipeline(
         stp_probe.finished_at = ts
         stp_probe.duration_ms = 34
         stp_probe.output_payload = {
-            "baseline_price_cny": float(quote.final_price or 0),
-            "quote_id": quote.id,
+            "baseline_price_cny": float(quote.final_price or 0) if quote else None,
+            "quote_id": quote.id if quote else None,
         }
         stp_probe.evidence_json = {
-            "source_url": quote.source_url,
-            "evidence_ref": quote.evidence_ref,
+            "source_url": quote.source_url if quote else "",
+            "evidence_ref": quote.evidence_ref if quote else "live_probe_pending",
         }
 
     transition_task_atomic(db, task, "VERIFYING")
@@ -741,26 +773,32 @@ async def _execute_monitor_creation_pipeline(
         stp_ver.started_at = ts
         stp_ver.finished_at = ts
         stp_ver.duration_ms = 10
-        stp_ver.output_payload = {"verified": True, "non_zero_guard": "PASSED"}
+        stp_ver.output_payload = {"verified": quote is not None, "non_zero_guard": "PASSED"}
 
-    task.total_estimated_cny = quote.final_price
+    task.total_estimated_cny = quote.final_price if quote else None
     task.result_summary_json = {
         "monitor_id": monitor.id,
         "monitor_name": monitor.name,
         "cron_expr": monitor.cron_expr,
         "threshold_cny": float(threshold),
-        "baseline_price_cny": float(quote.final_price or 0),
+        "baseline_price_cny": float(quote.final_price or 0) if quote else None,
     }
     transition_task_atomic(db, task, "SUCCEEDED")
 
     await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(monitor))
 
     if emit_wechat:
-        content = (
-            f"已激活 XXL-Job 定时巡检【{monitor.name}】（Cron: `{monitor.cron_expr}`）。\n"
-            f"首次基准核价：{quote.title} 当前核验含税价 ¥{quote.final_price} "
-            f"（目标提醒阈值 ≤ ¥{threshold}）。一旦达标将第一时间向您微信推送提醒卡！"
-        )
+        if quote is not None:
+            content = (
+                f"已激活 XXL-Job 定时巡检【{monitor.name}】（Cron: `{monitor.cron_expr}`）。\n"
+                f"首次基准核价：{quote.title} 当前核验含税价 ¥{quote.final_price} "
+                f"（目标提醒阈值 ≤ ¥{threshold}）。一旦达标将第一时间向您微信推送提醒卡！"
+            )
+        else:
+            content = (
+                f"已激活 XXL-Job 定时巡检【{monitor.name}】（Cron: `{monitor.cron_expr}`，目标阈值 ≤ ¥{threshold}）。\n"
+                "首次实时探测暂未获取到有效报价（可能需完成平台登录授权或当前无可售舱位），后台将继续按计划自动巡检。"
+            )
         m_card = await _emit_wechat_message(
             db,
             msg_type="QUOTE_CARD",
@@ -772,11 +810,11 @@ async def _execute_monitor_creation_pipeline(
                 "origin": origin,
                 "destination": destination,
                 "threshold_cny": float(threshold),
-                "recommended_total_cny": float(quote.final_price or 0),
+                "recommended_total_cny": float(quote.final_price or 0) if quote else 0.0,
                 "cron_expr": monitor.cron_expr,
-                "items": [serialize_quote(quote)],
-                "quotes": [serialize_quote(quote)],
-                "uncovered_sources": [],
+                "items": [serialize_quote(quote)] if quote else [],
+                "quotes": [serialize_quote(quote)] if quote else [],
+                "uncovered_sources": [] if quote else ["首次实时探测暂未拿到有效价格，待下次定时巡检更新"],
             },
             task_id=task.id,
             conversation_id=conversation_id,
@@ -868,7 +906,7 @@ async def _execute_travel_parity_pipeline(
         db.flush()
 
     try:
-        raw_quotes, disclosures = collect_multi_platform_travel_quotes(
+        raw_quotes, disclosures = await collect_multi_platform_travel_quotes_async(
             db,
             origin=origin,
             destination=destination,
@@ -974,6 +1012,7 @@ async def _execute_travel_parity_pipeline(
             "collected_count": len(persisted_quotes),
             "platforms": sorted({q.platform for q in persisted_quotes}),
             "allow_public_degrade": allow_public_degrade,
+            "connector_mode": runtime_config.travel_connector_mode,
         }
         stp_quotes.evidence_json = {
             "quote_ids": [q.id for q in persisted_quotes],
@@ -990,7 +1029,7 @@ async def _execute_travel_parity_pipeline(
         await ws_hub.broadcast("QUOTE_OBSERVED", serialize_quote(q))
 
     if stp_ver:
-        stp_ver.status = "SUCCEEDED"
+        stp_ver.status = "SUCCEEDED" if parity.verified_quotes else "FAILED"
         stp_ver.started_at = now_cst()
         stp_ver.finished_at = now_cst()
         stp_ver.duration_ms = 16
@@ -1000,13 +1039,61 @@ async def _execute_travel_parity_pipeline(
             "member_savings_cny": float(parity.member_savings_cny),
         }
         stp_ver.evidence_json = {
-            "verifier_verdict": "PARITY_VERIFIED",
+            "verifier_verdict": "PARITY_VERIFIED" if parity.verified_quotes else "NO_LIVE_QUOTES_AVAILABLE",
             "recommended_quote_ids": [q.id for q in parity.recommended_quotes],
         }
         await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
 
     bgt = task.budget_limit_cny or runtime_config.default_budget_limit_cny
     budget_saved = (bgt - parity.total_estimated_cny).quantize(Decimal("0.01"))
+
+    # Honest empty-result handling in live mode: never fabricate quotes or issue a ¥0 approval card
+    if not parity.verified_quotes:
+        disclosure_text = "\n".join(f"• {d}" for d in disclosures) if disclosures else "• 当前各平台未返回有效实时报价"
+        task.result_summary_json = {
+            "recommended_bundle": "实时查询未获取到可核验报价（已拒绝虚构价格）",
+            "recommended_total_cny": 0.0,
+            "budget_limit_cny": float(bgt),
+            "weather_summary": (weather_info or {}).get("summary"),
+            "uncovered_sources": disclosures,
+            "remediation_actions": [
+                "在服务器或本机运行 `python scripts/login_platform.py --platform all` 完成 12306/携程/飞猪/美团/亚朵 登录授权后重试",
+                "确认出行日期在 12306 15 天预售期内，或检查服务器对中国大陆出行站点的网络连通性",
+            ],
+        }
+        if emit_wechat:
+            empty_msg = await _emit_wechat_message(
+                db,
+                msg_type="QUOTE_CARD",
+                content=(
+                    f"已完成 {origin}↔{destination} ({depart_date}) 实时渠道探测，当前未获取到可核验实时报价（Runa 绝不编造模拟价格）：\n"
+                    f"{disclosure_text}\n"
+                    f"{(weather_info or {}).get('summary', '')}"
+                ).strip(),
+                card_payload={
+                    "task_id": task.id,
+                    "title": f"{origin}↔{destination} 实时渠道探测结果（待补充登录态/重试）",
+                    "origin": origin,
+                    "destination": destination,
+                    "passenger_count": pax,
+                    "budget_limit_cny": float(bgt),
+                    "recommended_total_cny": 0.0,
+                    "items": [],
+                    "quotes": [],
+                    "recommended_items": [],
+                    "uncovered_sources": disclosures,
+                },
+                task_id=task.id,
+                conversation_id=conversation_id,
+            )
+            msgs.append(empty_msg)
+        transition_task_atomic(db, task, "VERIFYING")
+        transition_task_atomic(db, task, "FAILED", error_code="NO_LIVE_QUOTES", error_message="所有实时渠道均未返回有效报价")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": "VERIFYING", "current_status": "FAILED"},
+        )
+        return msgs
 
     task.result_summary_json = {
         "recommended_bundle": parity.recommended_summary,
@@ -1021,11 +1108,13 @@ async def _execute_travel_parity_pipeline(
     }
 
     if emit_wechat:
+        covered_plats = "、".join(sorted({q.platform.upper() for q in parity.verified_quotes}))
+        uncovered_note = f"\n未覆盖/待授权说明：{'；'.join(disclosures[:3])}" if disclosures else ""
         quote_card_text = (
-            f"已完成 12306、携程、飞猪、美团同规格核价（{pax}成人含税对齐）：\n"
+            f"已完成 {covered_plats} 跨平台同规格核价（{pax}成人含税对齐）：\n"
             f"最优方案：{parity.recommended_summary}\n"
             f"会员专享节省：¥{parity.member_savings_cny} | 预算结余：¥{budget_saved}\n"
-            f"{(weather_info or {}).get('summary', '')}"
+            f"{(weather_info or {}).get('summary', '')}{uncovered_note}"
         ).strip()
         q_msg = await _emit_wechat_message(
             db,
@@ -1229,7 +1318,7 @@ async def handle_approval_decision(
     allow_degrade = bool(constraints.get("allow_public_degrade", False))
 
     # Mandatory Pre-Commit Repricing Check
-    reprice = reprice_before_commit(
+    reprice = await reprice_before_commit_async(
         db, task=task, approval=approval, allow_public_degrade=allow_degrade
     )
     if not reprice.passed:
@@ -1342,6 +1431,150 @@ async def handle_approval_decision(
     fault = (task.fault_injection or "").strip().lower()
     simulate_timeout = fault == "timeout_on_submit"
     simulate_partial_hotel = fault == "partial_hotel_sold_out"
+
+    # In LIVE mode (without fault injection), never fabricate fake upstream order numbers!
+    # Prepare real official pre-filled checkout links and hand off to user for L4 native confirmation/payment.
+    if (runtime_config.travel_connector_mode or "live").strip().lower() != "simulation" and not fault:
+        live_orders: list[ExternalOrder] = []
+        checkout_links: list[dict[str, Any]] = []
+        orig_city = str(constraints.get("origin", "杭州"))
+        dest_city = str(constraints.get("destination", "成都"))
+        dep_date = str(constraints.get("depart_date", "2026-12-18"))
+        ret_date = str(constraints.get("return_date", dep_date))
+        pax_cnt = int(constraints.get("passenger_count", len(passengers) or 1))
+
+        for idx, item in enumerate(items, start=1):
+            platform = str(item["platform"])
+            item_type = str(item["item_type"])
+            item_id = str(item["item_id"])
+            title = str(item["title"])
+            amt = Decimal(str(item["final_price"])).quantize(Decimal("0.01"))
+            s_date = str(item.get("service_date", dep_date))
+            idem_key = build_idempotency_key(
+                task_id=task.id,
+                step_key=f"live_handoff_{item_type}_{idx}",
+                platform=platform,
+                item_id=item_id,
+                passengers_or_guests=passengers,
+                service_date=s_date,
+            )
+            checkout_url = build_official_checkout_url(
+                platform=platform,
+                item_type=item_type,
+                origin=orig_city,
+                destination=dest_city,
+                depart_date=s_date,
+                return_date=ret_date,
+                passenger_count=pax_cnt,
+                item_title=title,
+            )
+            ext_order = ExternalOrder(
+                id=new_id("ord"),
+                task_id=task.id,
+                step_id=stp_submit.id if stp_submit else None,
+                approval_id=approval.id,
+                idempotency_key=idem_key,
+                platform=platform,
+                item_type=item_type,
+                item_summary=title,
+                external_order_no=None,
+                status="PENDING_USER_PAYMENT",
+                payment_status="AWAITING_USER_CONFIRM",
+                amount_cny=amt,
+                currency="CNY",
+                order_payload_json={
+                    "item_id": item_id,
+                    "passengers": passengers,
+                    "service_date": s_date,
+                    "checkout_url": checkout_url,
+                    "execution_mode": "LIVE_OFFICIAL_HANDOFF",
+                },
+                created_at=now_cst(),
+                updated_at=now_cst(),
+            )
+            db.add(ext_order)
+            live_orders.append(ext_order)
+            checkout_links.append(
+                {
+                    "platform": platform,
+                    "item_type": item_type,
+                    "title": title,
+                    "amount_cny": float(amt),
+                    "url": checkout_url,
+                }
+            )
+        db.flush()
+
+        if stp_submit:
+            stp_submit.status = "BLOCKED_HUMAN"
+            stp_submit.output_payload = {"checkout_urls": checkout_links}
+            await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_submit))
+
+        prev_st = transition_task_atomic(db, task, "WAITING_HUMAN")
+        task.result_summary_json = {
+            **(task.result_summary_json or {}),
+            "pending_human_takeover": {
+                "takeover_type": "REAL_PAYMENT_HANDOFF",
+                "reason": "Sentinel L4 资金安全边界：已生成各平台官方预填下单入口，请本人在官方页面核对实名乘车人并完成最终支付。",
+                "checkout_urls": checkout_links,
+            },
+        }
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="ORDER_SUBMITTED",
+            decision="REQUIRE_HUMAN",
+            severity="INFO",
+            task_id=task.id,
+            payload={
+                "mode": "LIVE_OFFICIAL_HANDOFF",
+                "checkout_count": len(checkout_links),
+                "total_amount_cny": float(approval.amount_cny),
+            },
+        )
+        link_lines = "\n".join(
+            f"• [{c['platform'].upper()}] {c['title']} (¥{c['amount_cny']:.2f})\n  {c['url']}"
+            for c in checkout_links
+        )
+        await _emit_wechat_message(
+            db,
+            msg_type="HUMAN_TAKEOVER_CARD",
+            content=(
+                f"【Sentinel L4 官方原生下单与支付交接】您的审批已通过二次核价（总额 ¥{approval.amount_cny}）。\n"
+                f"为保障资金与实名信息安全，Runa 绝不模拟伪造订单或代输支付密码，请点击以下官方直达链接完成最后确认与付款：\n{link_lines}"
+            ),
+            card_payload={
+                "task_id": task.id,
+                "approval_id": approval.id,
+                "takeover_type": "REAL_PAYMENT_HANDOFF",
+                "status": "PENDING",
+                "reason": "请通过官方原生收银台完成最终下单与付款，完成后可回复「已支付确认」。",
+                "checkout_urls": checkout_links,
+                "available_resolutions": ["PAYMENT_CONFIRMED", "ABORT_TASK"],
+            },
+            task_id=task.id,
+            approval_id=approval.id,
+        )
+        db.commit()
+        await ws_hub.broadcast(
+            "ORDER_STATUS_CHANGED",
+            {"task_id": task.id, "orders": [serialize_external_order(o) for o in live_orders]},
+        )
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev_st, "current_status": "WAITING_HUMAN"},
+        )
+        return {
+            "approval_id": approval.id,
+            "status": "APPROVED",
+            "consumed": True,
+            "mode": "LIVE_OFFICIAL_HANDOFF",
+            "task_id": task.id,
+            "task_status": task.status,
+            "checkout_urls": checkout_links,
+            "external_orders": [serialize_external_order(o) for o in live_orders],
+            "decided_at": to_iso8601(approval.decided_at),
+        }
 
     created_orders: list[ExternalOrder] = []
     timed_out = False
@@ -1658,8 +1891,34 @@ async def resolve_human_takeover(
             db, task_id=task.id, resolution_status="RESOLVED", resolution=res
         )
         transition_task_atomic(db, task, "VERIFYING")
-        ok, _ = verify_external_orders_independently(db, orders=list(task.external_orders))
-        final_st = "SUCCEEDED" if (ok or not task.external_orders) else "FAILED"
+        is_live_handoff = any(
+            (o.order_payload_json or {}).get("execution_mode") == "LIVE_OFFICIAL_HANDOFF"
+            for o in task.external_orders
+        )
+        if is_live_handoff:
+            ts_pay = now_cst()
+            for o in task.external_orders:
+                o.status = "CONFIRMED"
+                o.payment_status = "PAID_VERIFIED"
+                if note and not o.external_order_no:
+                    o.external_order_no = note.strip()[:64]
+                o.verification_evidence_json = {
+                    "verifier_status": "USER_CONFIRMED_OFFICIAL_CHECKOUT",
+                    "confirmed_at": to_iso8601(ts_pay),
+                    "note": note or "用户已在官方原生收银台完成确认与付款",
+                }
+                o.updated_at = ts_pay
+            final_st = "SUCCEEDED"
+            await _emit_wechat_message(
+                db,
+                msg_type="TEXT",
+                content="已登记您的官方下单与支付确认，任务已完结并归档至审计台账。",
+                card_payload={"task_id": task.id, "status": "SUCCEEDED"},
+                task_id=task.id,
+            )
+        else:
+            ok, _ = verify_external_orders_independently(db, orders=list(task.external_orders))
+            final_st = "SUCCEEDED" if (ok or not task.external_orders) else "FAILED"
         transition_task_atomic(db, task, final_st)
         db.commit()
         await ws_hub.broadcast(
@@ -1780,15 +2039,17 @@ async def execute_monitor_probe(
     criteria = monitor.target_criteria_json or {}
     origin = str(criteria.get("origin", "杭州"))
     destination = str(criteria.get("destination", "成都"))
+    depart_date_str = str(criteria.get("depart_date", "2026-12-18"))
     item_type = str(criteria.get("item_type", "flight"))
     threshold = Decimal(str(criteria.get("threshold_cny", 650.0))).quantize(Decimal("0.01"))
     pax = int(criteria.get("passenger_count", 1))
     platforms = list(criteria.get("platforms") or ["ctrip", "fliggy"])
 
     previous_price = monitor.last_observed_price_cny
-    raw_q = probe_monitor_lowest_quote(
+    raw_q = await probe_monitor_lowest_quote_async(
         origin=origin,
         destination=destination,
+        depart_date=depart_date_str,
         item_type=item_type,
         threshold_cny=threshold,
         passenger_count=pax,
@@ -1797,6 +2058,33 @@ async def execute_monitor_probe(
     )
 
     ts = now_cst()
+    if raw_q is None:
+        monitor.last_run_at = ts
+        monitor.run_count = (monitor.run_count or 0) + 1
+        monitor.updated_at = ts
+        monitor.last_result_json = {
+            "quote_id": None,
+            "platform": platforms[0] if platforms else None,
+            "observed_price_cny": None,
+            "threshold_cny": float(threshold),
+            "alert_triggered": False,
+            "notified_wechat_msg_id": None,
+            "triggered_at": to_iso8601(ts),
+            "note": "本次实时巡检未获取到有效报价（零虚构、不触发误报）",
+        }
+        db.commit()
+        await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(monitor))
+        return {
+            "monitor_id": monitor.id,
+            "triggered_at": to_iso8601(ts),
+            "observed_lowest_price_cny": None,
+            "threshold_cny": float(threshold),
+            "alert_triggered": False,
+            "notified_wechat_msg_id": None,
+            "quote_id": None,
+            "monitor": serialize_monitor(monitor),
+        }
+
     quote = PriceQuote(
         id=new_id("qte"),
         task_id=None,
@@ -2051,4 +2339,7 @@ def parse_quick_wechat_command(content: str) -> tuple[str, str | None] | None:
         return ("HUMAN_RESUME", None)
     if txt in ("改用公开价继续", "降级公开牌价", "改用公开未登录价继续比价"):
         return ("HUMAN_DEGRADE", None)
+    if txt in ("已支付确认", "确认已支付", "已付款", "已完成支付"):
+        return ("HUMAN_PAYMENT_CONFIRMED", None)
     return None
+

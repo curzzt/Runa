@@ -62,6 +62,13 @@ const BROWSER_PLATFORMS: Array<{
     accountDefault: '138****5920 (美团黑钻住宿会话)',
     privilegeDesc: '核心商圈酒店会员连住立减价与到店取消保障核实',
   },
+  {
+    key: 'atour',
+    title: '亚朵官方',
+    profileUri: 'profile://isolated/cn-atour',
+    accountDefault: '138****5920 (亚朵官方直订会员会话)',
+    privilegeDesc: '亚朵星球官方直订会员价、含早权益与延迟退房实时核查',
+  },
 ]
 
 export function NodesView({

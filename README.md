@@ -213,12 +213,43 @@ npm run dev -- --host 0.0.0.0 --port 15173
 Runa 默认开箱启用**内置确定性智能引擎**（零密钥即可体验全流程）。如需接入真实大模型推理：
 1. 在 Web OS 右上角点击 **「模型配置」** 打开在线热配置抽屉（或在 `backend/.env` 中配置）；
 2. 选择 **OpenAI 兼容大模型 API**，填入任意兼容接口参数后保存即可热生效（API Key 在后端严格掩码存储，绝不明文回显）：
-   - **DeepSeek**：`Base URL = https://api.deepseek.com/v1`，`Model = deepseek-chat`
+   - **DeepSeek（默认最新推荐）**：`Base URL = https://api.deepseek.com/v1`，`Model = deepseek-flash`（指向最新 `DeepSeek-V4.1-Flash-1214`；重度复杂推理可选 `deepseek-v4-pro`）
    - **OpenAI**：`Base URL = https://api.openai.com/v1`，`Model = gpt-4.1-mini` / `gpt-4o`
    - **通义千问 Qwen**：`Base URL = https://dashscope.aliyuncs.com/compatible-mode/v1`，`Model = qwen-max`
    - **本地 Ollama**：`Base URL = http://127.0.0.1:11434/v1`，`Model = qwen2.5:14b`
 
-### 7.2 接入个人微信（OpenClaw `@tencent-weixin/openclaw-weixin`）
+### 7.2 接入企业微信自建应用（推荐路线 A · 个人微信内直接收发）
+个人亦可免费注册企业微信，并在后台开启 **「微工作台 / 微信插件」** 扫码关注后，**直接就在日常个人微信里收发消息、审批下单、接收降价预警**，零封号风险且支持主动推送：
+1. 在企业微信管理后台创建一个自建应用，记下 `CorpID`、`AgentID`、`Secret`；
+2. 配置「企业可信 IP」（你的服务器出口 IP）并在「接收消息 → 设置 API 接收」填入：
+   - **URL**：`https://<your-domain>/api/v1/wechat/wecom/callback`
+   - **Token** 与 **43 位 EncodingAESKey**：在企微后台点击随机生成并填入 Runa；
+3. 在 `backend/.env` 中配置（或直接在 Web OS「网关配置 → 企业微信回调」面板在线保存并点击测试推送）：
+   ```env
+   WECOM_ENABLED=true
+   WECOM_CORP_ID=wwxxxxxxxxxxxxxxxx
+   WECOM_AGENT_ID=1000002
+   WECOM_CORP_SECRET=你的应用Secret
+   WECOM_TOKEN=你的回调Token
+   WECOM_ENCODING_AES_KEY=你的43位EncodingAESKey
+   WECOM_ALLOWED_USERS=你的企微UserID
+   WECOM_DEFAULT_TO_USER=你的企微UserID
+   ```
+
+### 7.3 启用真实 5 大出行平台抓取与下单交接（12306 / 携程 / 飞猪 / 美团 / 亚朵官方）
+Runa 默认启用 **`TRAVEL_CONNECTOR_MODE=live`**（严禁伪造价格或虚拟订单号）：
+- **铁路 12306（L1 官方公开接口）**：自动拉取 `station_name.js` 站名电报码，直连 `kyfw.12306.cn/otn/leftTicket` 实时查询车次、余票与官方票价；
+- **携程 / 飞猪 / 美团 / 亚朵官方（L2/L3 受控隔离 Playwright Profile + 可选商旅 API）**：
+  1. 首次使用前，在本地或带桌面环境的机器上运行隔离浏览器登录助手，手动扫码登录各平台一次（凭证仅持久化于 `~/.runa/profiles/<platform>`，零 Cookie 导出）：
+     ```bash
+     backend/.venv/bin/python scripts/login_platform.py --platform all
+     # 或按单个平台登录：12306 / ctrip / fliggy / meituan / atour
+     ```
+  2. 如拥有企业商旅/联盟官方 API，亦可在 `backend/.env` 中配置 `CTRIP_API_BASE_URL` / `FLIGGY_API_BASE_URL` / `MEITUAN_API_BASE_URL` / `ATOUR_API_BASE_URL` 优先走 L1 API；
+  3. 遇到登录态过期或滑块人机验证时，Runa 严禁绕过验证，将自动挂起至 `WAITING_HUMAN` 通知本人接管；
+  4. 用户审批确认下单后，在 `live` 模式下 Runa 绝不虚构外部订单号，而是生成预填参数后的**各平台官方直达下单/收银台链接**推送至微信，由本人在官方原生页面完成最终核对与支付，完成后回复「已支付确认」归档。
+
+### 7.4 备选：接入个人微信（OpenClaw `@tencent-weixin/openclaw-weixin`）
 1. 在具备 Node.js 环境的本地常开机器上安装 OpenClaw 与腾讯官方维护的微信通道插件：
    ```bash
    npx -y @tencent-weixin/openclaw-weixin-cli install
@@ -228,8 +259,8 @@ Runa 默认开箱启用**内置确定性智能引擎**（零密钥即可体验�
 2. 使用个人微信扫码确认授权（会话凭证仅保存在本地 `~/.openclaw` 目录）；
 3. 将消息回调指向 Runa 网关桥接端点：
    - **Webhook 地址**：`POST http://<your-runa-host>:8000/api/v1/wechat/openclaw/webhook`
-   - **鉴权 Header**：`X-OpenClaw-Token: <OPENCLAW_WEBHOOK_TOKEN>`
-   - Runa 会自动对 `external_msg_id` 执行 Redis 1 小时幂等去重，校验发送者白名单，并将进度卡片、比价结果与审批请求同步回微信会话。
+   - **鉴权 Header**：`X-OpenClaw-Token: <OPENCLAW_WEBHOOK_TOKEN>`（已强制校验，缺失或错误均返回 `401`）
+   - 配合 `WECHAT_ALLOWED_USERS` 白名单与 Redis 1 小时幂等去重保障安全。
 
 ---
 
@@ -271,8 +302,8 @@ Runa 默认开箱启用**内置确定性智能引擎**（零密钥即可体验�
 | `XXL_JOB_ADMIN_URL` | `http://127.0.0.1:8080/xxl-job-admin` | XXL-Job 调度中心地址（配合 `APScheduler` 双保险） |
 | `XXL_JOB_ACCESS_TOKEN` | `runa_xxl_token` | XXL-Job Admin 与 Executor 双向鉴权令牌 |
 | `PLANNER_MODE` | `auto` | `auto` / `openai_compatible` / `deterministic` |
-| `LLM_BASE_URL` / `LLM_MODEL` | `https://api.openai.com/v1` / `gpt-4o-mini` | 可替换 OpenAI 兼容模型地址与模型名称 |
-| `LLM_API_KEY` | *(空)* | 可选外部大模型密钥（支持 UI 在线热更新，严禁写入日志） |
+| `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | `https://api.deepseek.com/v1` / `deepseek-flash` | 默认最新 DeepSeek-V4.1-Flash-1214（也兼容 `OPENAI_BASE_URL` / `LLM_MODEL`） |
+| `DEEPSEEK_API_KEY` | *(空)* | 可选外部大模型密钥（兼容 `OPENAI_API_KEY` / `LLM_API_KEY`，支持 UI 热更新，严禁写入日志） |
 | `DEFAULT_BUDGET_LIMIT_CNY` | `4000.00` | Sentinel 默认单任务预算硬上限（CNY） |
 
 ---

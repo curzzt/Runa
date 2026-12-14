@@ -269,6 +269,8 @@ def _deterministic_extract_and_plan(
             "携程",
             "飞猪",
             "美团",
+            "亚朵",
+            "亚朵星球",
             "去哪儿",
             "预订",
             "锁单",
@@ -396,7 +398,7 @@ def _deterministic_extract_and_plan(
         },
         {
             "step_key": "multi_platform_quotes",
-            "name": "并行采集 12306 / 携程会员 / 飞猪 / 美团 跨平台实时报价",
+            "name": "并行采集 12306 / 携程 / 飞猪 / 美团 / 亚朵官方 跨平台实时报价",
             "stage": "EXECUTE",
             "tool_name": "connector.multi_travel_parity",
             "executor_tier": "TIER3_DEVICE_NODE",
@@ -549,7 +551,7 @@ async def generate_execution_plan(
                         },
                         {"role": "user", "content": prompt},
                     ],
-                    "max_tokens": 1200,
+                    "max_tokens": 4096,
                     "temperature": 0.1,
                 },
             )
@@ -602,10 +604,10 @@ async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
     if runtime_config.effective_planner == "openai_compatible":
         try:
             system_prompt = (
-                "你是 Runa（个人通用执行 AI 智能体系统），运行在用户专属云服务器上，当前接入 DeepSeek 大模型引擎并通过微信协同通道与 Web 控制平面提供服务。\n"
+                "你是 Runa（个人通用执行 AI 智能体系统），运行在用户专属云服务器上，当前接入最新 DeepSeek（V4.1 Flash / V4 Pro）大模型引擎，并通过企业微信与 Web 控制平面提供服务。\n"
                 "你的核心能力包括：\n"
                 "1. 通用智能问答、方案撰写、代码与日程规划；\n"
-                "2. 跨平台同规格旅行比价（铁路 12306、携程旅行、飞猪旅行、美团酒店）与先审批后锁单；\n"
+                "2. 跨平台同规格旅行比价（铁路 12306、携程旅行、飞猪旅行、美团酒店、亚朵官方直订）与先审批后官方下单交接；\n"
                 "3. 外部网页安全抓取与四层防提示词注入隔离保护；\n"
                 "4. 定时低价机票/余票自动巡检与微信降价提醒。\n"
                 "回答要求：使用自然、干练、友好的中文直接作答；严禁在给用户的回复中出现任何英文大写下划线状态枚举词。"
@@ -623,7 +625,7 @@ async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": raw_input},
                         ],
-                        "max_tokens": 1500,
+                        "max_tokens": 4096,
                         "temperature": 0.5,
                     },
                 )
