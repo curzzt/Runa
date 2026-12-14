@@ -730,3 +730,88 @@ async def test_12_live_middleware_redis_kafka_xxl_integration() -> None:
         await kafka_bus.stop()
         await redis_store.stop()
 
+
+async def test_13_zero_hallucination_self_drive_multi_stop_without_budget_origin_or_pax(
+    client: AsyncClient,
+) -> None:
+    """Ensure unstated budget, origin, passenger count, and flights/trains are NEVER fabricated."""
+    zhoushan_prompt = (
+        "我理一下，就是31号上午出发，去马目山，待一天，然后晚上去舟山码头附近住一晚，"
+        "然后隔天从码头出发去庙子湖岛，玩一天，然后住一晚，隔天白天再回来 "
+        "帮我规划行程，自驾出发，需要订酒店 12月31日，舟山码头附近，性价比高的酒店，优先亚朵，"
+        "1月1日 庙子湖岛 民宿"
+    )
+    r = await client.post("/api/v1/wechat/messages", json={"content": zhoushan_prompt})
+    assert r.status_code == 201
+    body = r.json()
+    task_id = body["task_id"]
+    assert body["task_status"] == "WAITING_APPROVAL"
+
+    task = body["task"]
+    assert task["budget_limit_cny"] is None
+    constraints = task["constraints_json"]
+    assert constraints["budget_limit_cny"] is None
+    assert constraints["origin"] is None
+    assert constraints["passenger_count"] is None
+    assert constraints["transport_mode"] == "self_drive"
+    assert constraints["depart_date"] == "2026-12-31"
+    assert len(constraints["hotel_requests"]) == 2
+    assert constraints["hotel_requests"][0]["check_in_date"] == "2026-12-31"
+    assert "亚朵" in constraints["hotel_requests"][0]["preference"]
+    assert "亚朵" in constraints["hotel_requests"][0]["suggested_property_name"]
+    assert constraints["hotel_requests"][1]["check_in_date"] == "2027-01-01"
+    assert "庙子湖" in constraints["hotel_requests"][1]["location"]
+    assert constraints.get("itinerary_plan")
+    assert "马目山" in constraints["itinerary_plan"]
+    assert "庙子湖" in constraints["itinerary_plan"]
+
+    # Verify quotes: strictly hotel/homestay legs ONLY (zero fabricated trains or flights!)
+    q_data = (await client.get(f"/api/v1/quotes?task_id={task_id}")).json()
+    assert q_data["total"] == 6  # 2 dated lodging segments x 3 platforms (Ctrip, Meituan, Fliggy)
+    assert all(q["item_type"] == "hotel" for q in q_data["quotes"])
+    assert all(q["specification"].get("passenger_count") is None for q in q_data["quotes"])
+    check_in_dates = {q["specification"].get("check_in_date") for q in q_data["quotes"]}
+    assert check_in_dates == {"2026-12-31", "2027-01-01"}
+    rec_quotes = [q for q in q_data["quotes"] if q["is_recommended"]]
+    assert len(rec_quotes) == 2
+
+    # Verify WeChat cards never fabricate 4000, 预算上限, 预算结余, 杭州, or 2成人
+    msgs = (await client.get("/api/v1/wechat/messages")).json()
+    task_msgs = [m for m in msgs if m["task_id"] == task_id]
+    for m in task_msgs:
+        text_blob = f"{m['content']} {m['card_payload'].get('title', '')} {m['card_payload'].get('summary', '')}"
+        assert "4000" not in text_blob
+        assert "4,000" not in text_blob
+        assert "预算上限" not in text_blob
+        assert "预算结余" not in text_blob
+        assert "杭州" not in text_blob
+        assert "2成人" not in text_blob
+
+    apr_card = next(m for m in task_msgs if m["msg_type"] == "APPROVAL_CARD")
+    cp = apr_card["card_payload"]
+    assert cp["budget_limit_cny"] is None
+
+    # Approve and verify multi-segment lodging orders lock cleanly without budget error or fabricated receipt budget
+    r_dec = await client.post(
+        f"/api/v1/approvals/{cp['approval_id']}/decide",
+        json={
+            "decision": "APPROVE",
+            "expected_params_hash": cp["params_hash"],
+            "approval_nonce": cp["approval_nonce"],
+        },
+    )
+    assert r_dec.status_code == 200
+    dec_data = r_dec.json()
+    assert dec_data["task_status"] == "SUCCEEDED"
+    assert len(dec_data["external_orders"]) == 2
+
+    msgs_after = (await client.get("/api/v1/wechat/messages")).json()
+    receipt = next(
+        m for m in msgs_after if m["task_id"] == task_id and m["msg_type"] == "ORDER_RECEIPT_CARD"
+    )
+    assert receipt["card_payload"]["budget_limit_cny"] is None
+    assert receipt["card_payload"]["budget_saved_cny"] is None
+    assert "4000" not in receipt["content"]
+    assert "预算结余" not in receipt["content"]
+
+

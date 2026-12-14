@@ -64,6 +64,14 @@ async def reconcile_unknown_outcome_task(
             upstream_ledger.remove_for_test_simulation(order.idempotency_key)
 
         # Step 1: Read-only upstream query BEFORE any retry!
+        plat_cn = {
+            "12306": "铁路12306",
+            "ctrip": "携程旅行",
+            "fliggy": "飞猪旅行",
+            "meituan": "美团酒店",
+            "qunar": "去哪儿网",
+        }
+        plat_label = plat_cn.get(order.platform.lower(), order.platform)
         existing = upstream_ledger.query_by_idempotency_key(order.idempotency_key)
         if existing is not None or sim_mode == "FOUND_CONFIRMED":
             if existing is None:
@@ -75,7 +83,7 @@ async def reconcile_unknown_outcome_task(
                     item_id=str((order.order_payload_json or {}).get("item_id", "ITEM")),
                     item_summary=order.item_summary,
                     amount_cny=order.amount_cny,
-                    passengers=list((order.order_payload_json or {}).get("passengers", ["张*"])),
+                    passengers=list((order.order_payload_json or {}).get("passengers") or ["本人实名预订人"]),
                     simulate_timeout=False,
                 )
             order.external_order_no = existing.external_order_no
@@ -87,7 +95,7 @@ async def reconcile_unknown_outcome_task(
                 86400,
             )
             reconcile_notes.append(
-                f"[{order.platform.upper()}] 远端账本查得幂等键关联既有订单 {existing.external_order_no}，直接回填凭证（零重单）"
+                f"[{plat_label}] 远端账本查得幂等键关联既有订单 {existing.external_order_no}，直接回填凭证（零重单）"
             )
         else:
             # Confirmed 0 upstream side effect -> release lock and execute single safe retry under same idempotency_key
@@ -103,7 +111,7 @@ async def reconcile_unknown_outcome_task(
                     item_id=str((order.order_payload_json or {}).get("item_id", "ITEM")),
                     item_summary=order.item_summary,
                     amount_cny=order.amount_cny,
-                    passengers=list((order.order_payload_json or {}).get("passengers", ["张*"])),
+                    passengers=list((order.order_payload_json or {}).get("passengers") or ["本人实名预订人"]),
                     simulate_timeout=False,
                 )
                 order.external_order_no = created.external_order_no
@@ -115,7 +123,7 @@ async def reconcile_unknown_outcome_task(
                     86400,
                 )
                 reconcile_notes.append(
-                    f"[{order.platform.upper()}] 确认远端零副作用后安全补发 1 次成功，订单号 {created.external_order_no}"
+                    f"[{plat_label}] 确认远端零副作用后安全补发 1 次成功，订单号 {created.external_order_no}"
                 )
 
         mut_calls = upstream_ledger.mutation_count(order.idempotency_key)
@@ -144,7 +152,7 @@ async def reconcile_unknown_outcome_task(
         task_id=task.id,
         step_index=len(task.steps) + 1,
         step_key=f"reconcile_ledger_{orders[0].reconcile_attempts if orders else 1}",
-        name="Independent Reconciler 先查后试外部账本对账恢复",
+        name="独立对账器先查后试外部账本对账恢复",
         stage="RECONCILE",
         tool_name="reconciler.query_before_retry",
         executor_tier="TIER3_DEVICE_NODE",
@@ -192,6 +200,13 @@ async def reconcile_unknown_outcome_task(
     )
 
     # Push verified ORDER_RECEIPT_CARD to WeChat timeline
+    plat_cn_map = {
+        "12306": "铁路12306",
+        "ctrip": "携程旅行",
+        "fliggy": "飞猪旅行",
+        "meituan": "美团酒店",
+        "qunar": "去哪儿网",
+    }
     receipt_card_payload = {
         "task_id": task.id,
         "title": "超时对账恢复 · 独立核验订单凭证卡",
@@ -201,7 +216,7 @@ async def reconcile_unknown_outcome_task(
         "verification_badge": "INDEPENDENT_VERIFIER_PASSED",
         "environment": "SANDBOX_SIMULATION",
         "total_amount_cny": float(total_paid),
-        "budget_limit_cny": float(task.budget_limit_cny) if task.budget_limit_cny else None,
+        "budget_limit_cny": float(task.budget_limit_cny) if task.budget_limit_cny is not None else None,
         "orders": [serialize_external_order(o) for o in orders],
         "verified_at": to_iso8601(ts),
         "summary": summary_str,
@@ -215,7 +230,7 @@ async def reconcile_unknown_outcome_task(
         msg_type="ORDER_RECEIPT_CARD",
         content=(
             f"【对账核验完成 · 零重复下单】已通过先查后试找回并核验真实订单："
-            f"{', '.join(f'{o.platform.upper()}:{o.external_order_no}' for o in orders)}，"
+            f"{'，'.join(f'{plat_cn_map.get(o.platform.lower(), o.platform)}:{o.external_order_no}' for o in orders)}，"
             f"核验总额 ¥{total_paid}。"
         ),
         structured_card_json=receipt_card_payload,

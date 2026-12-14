@@ -191,7 +191,7 @@ async def create_and_run_task(
         budget_limit_cny=(
             Decimal(str(explicit_budget)).quantize(Decimal("0.01"))
             if explicit_budget is not None
-            else runtime_config.default_budget_limit_cny
+            else None
         ),
         skill_id=skill_id,
         fault_injection=fault_injection,
@@ -240,10 +240,12 @@ async def create_and_run_task(
             "replan_count": 0,
             "step_count": len(plan["steps"]),
         }
-        if "budget_limit_cny" in plan["constraints"]:
+        if plan["constraints"].get("budget_limit_cny") is not None:
             task.budget_limit_cny = Decimal(
                 str(plan["constraints"]["budget_limit_cny"])
             ).quantize(Decimal("0.01"))
+        elif explicit_budget is None:
+            task.budget_limit_cny = None
 
         for idx, s_def in enumerate(plan["steps"], start=1):
             route = route_tool(
@@ -348,7 +350,7 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
         }
     if task.intent_type == "WEB_SAFE_SCRAPE":
         url = c.get("source_url", "")
-        text = f"已收到外部网页采集任务，正在隔离沙箱抓取 {url} 并启动 Sentinel 四层防间接注入护盾扫描..."
+        text = f"已收到外部网页采集任务，正在隔离沙箱抓取 {url} 并启动安全护盾四层防间接注入扫描..."
         return text, {
             "task_id": task.id,
             "title": task.title,
@@ -359,12 +361,12 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
             "summary": text,
         }
     if task.intent_type == "TICKET_MONITOR":
-        orig = c.get("origin", "杭州")
-        dest = c.get("destination", "成都")
+        orig = c.get("origin") or "出发地"
+        dest = c.get("destination") or "目的地"
         th = c.get("threshold_cny", 650.0)
         text = (
             f"已收到 {orig}→{dest} 低价/余票巡检指令（目标阈值 < ¥{th:.0f}），"
-            "正在注册 XXL-Job 定时巡检任务并执行首次基准探测..."
+            "正在注册定时巡检任务并执行首次基准探测..."
         )
         return text, {
             "task_id": task.id,
@@ -376,15 +378,35 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
             "summary": text,
         }
 
-    orig = c.get("origin", "杭州")
-    dest = c.get("destination", "成都")
-    pax = c.get("passenger_count", 2)
-    bgt = float(task.budget_limit_cny or runtime_config.default_budget_limit_cny)
+    orig = c.get("origin")
+    dest = c.get("destination") or "目的地"
+    pax = c.get("passenger_count")
+    t_mode = c.get("transport_mode", "bundle")
+    is_lodging_only = t_mode in ("self_drive", "hotel_only") or not orig
+    bgt = float(task.budget_limit_cny) if task.budget_limit_cny is not None else None
+
+    route_phrase = (
+        f"{orig}↔{dest}"
+        if orig
+        else (f"自驾前往{dest}" if t_mode == "self_drive" else f"{dest}")
+    )
+    pax_phrase = f" {pax}人" if pax is not None else ""
+    bgt_phrase = f"（预算上限 ¥{bgt:,.2f}）" if bgt is not None else ""
+    channels = (
+        ["ctrip", "fliggy", "meituan", "atour"]
+        if is_lodging_only
+        else ["12306", "ctrip", "fliggy", "meituan", "atour"]
+    )
+    channels_phrase = (
+        "携程旅行、美团酒店、飞猪旅行与亚朵官方同规格住宿实时报价"
+        if is_lodging_only
+        else "12306、携程、飞猪、美团与亚朵官方同规格实时报价"
+    )
     insight = str(c.get("ai_insight") or "").strip()
     insight_suffix = f"\n智能规划建议：{insight}" if insight else ""
     text = (
-        f"已收到您的 {orig}↔{dest} {pax}人出行任务（预算上限 ¥{bgt:,.2f}），"
-        f"正在探测目的地实时天气并并行核查 12306、携程、飞猪、美团与亚朵官方同规格实时报价...{insight_suffix}"
+        f"已收到您的 {route_phrase}{pax_phrase}{'行程与住宿' if is_lodging_only else '出行'}任务{bgt_phrase}，"
+        f"正在探测目的地实时天气并并行核查 {channels_phrase}...{insight_suffix}"
     )
     return text, {
         "task_id": task.id,
@@ -392,7 +414,7 @@ def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
         "status": "PLANNING",
         "stage": "MULTI_PLATFORM_PARITY",
         "constraints": c,
-        "channels": ["12306", "ctrip", "fliggy", "meituan", "atour"],
+        "channels": channels,
         "budget_limit_cny": bgt,
         "progress_percent": 20,
         "summary": text,
@@ -838,14 +860,25 @@ async def _execute_travel_parity_pipeline(
 ) -> list[ChatMessage]:
     msgs: list[ChatMessage] = []
     c = dict(task.constraints_json or {})
-    origin = str(c.get("origin", "杭州"))
-    destination = str(c.get("destination", "成都"))
-    depart_date = str(c.get("depart_date", "2026-12-18"))
-    return_date = str(c.get("return_date", "2026-12-20"))
-    pax = int(c.get("passenger_count", 2))
-    nights = int(c.get("nights", 2))
+    raw_origin = c.get("origin")
+    origin = str(raw_origin).strip() if raw_origin else None
+    destination = str(c.get("destination") or "目的地").strip()
+    depart_date = str(c.get("depart_date") or "2026-12-31")
+    raw_return = c.get("return_date")
+    return_date = str(raw_return) if raw_return else None
+    raw_pax = c.get("passenger_count")
+    pax = int(raw_pax) if raw_pax is not None else None
+    nights = int(c.get("nights") or 1)
     prefer_rail_only = bool(c.get("prefer_rail_only", False))
+    transport_mode = str(c.get("transport_mode") or "bundle")
+    hotel_requests: list[dict[str, Any]] | None = (
+        list(c["hotel_requests"])
+        if isinstance(c.get("hotel_requests"), list) and c.get("hotel_requests")
+        else None
+    )
+    itinerary_plan = str(c.get("itinerary_plan") or "").strip() or None
     read_only = bool(c.get("read_only_query", False))
+    is_lodging_only = transport_mode in ("self_drive", "hotel_only") or not origin
 
     # Step 1: Live Weather Probe (if not already succeeded before human takeover)
     stp_weather = _find_step(task, "extract_and_weather")
@@ -915,6 +948,8 @@ async def _execute_travel_parity_pipeline(
             passenger_count=pax,
             nights=nights,
             prefer_rail_only=prefer_rail_only,
+            transport_mode=transport_mode,
+            hotel_requests=hotel_requests,
             allow_public_degrade=allow_public_degrade,
         )
     except SessionTakeoverRequiredError as takeover_err:
@@ -1044,8 +1079,18 @@ async def _execute_travel_parity_pipeline(
         }
         await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
 
-    bgt = task.budget_limit_cny or runtime_config.default_budget_limit_cny
-    budget_saved = (bgt - parity.total_estimated_cny).quantize(Decimal("0.01"))
+    bgt: Decimal | None = task.budget_limit_cny
+    budget_saved: Decimal | None = (
+        (bgt - parity.total_estimated_cny).quantize(Decimal("0.01"))
+        if bgt is not None
+        else None
+    )
+    route_label = (
+        f"{origin}↔{destination}"
+        if origin
+        else (f"自驾前往{destination}" if transport_mode == "self_drive" else f"{destination}住宿")
+    )
+    itinerary_block = f"【行程规划方案】\n{itinerary_plan}\n" if itinerary_plan else ""
 
     # Honest empty-result handling in live mode: never fabricate quotes or issue a ¥0 approval card
     if not parity.verified_quotes:
@@ -1053,12 +1098,13 @@ async def _execute_travel_parity_pipeline(
         task.result_summary_json = {
             "recommended_bundle": "实时查询未获取到可核验报价（已拒绝虚构价格）",
             "recommended_total_cny": 0.0,
-            "budget_limit_cny": float(bgt),
+            "budget_limit_cny": float(bgt) if bgt is not None else None,
+            "itinerary_plan": itinerary_plan,
             "weather_summary": (weather_info or {}).get("summary"),
             "uncovered_sources": disclosures,
             "remediation_actions": [
-                "在服务器或本机运行 `python scripts/login_platform.py --platform all` 完成 12306/携程/飞猪/美团/亚朵 登录授权后重试",
-                "确认出行日期在 12306 15 天预售期内，或检查服务器对中国大陆出行站点的网络连通性",
+                "在服务器或本机运行 `python scripts/login_platform.py --platform all` 完成各出行酒店平台登录授权后重试",
+                "确认入住/出行日期在平台开放预订期内，或检查服务器对中国大陆出行站点的网络连通性",
             ],
         }
         if emit_wechat:
@@ -1066,17 +1112,20 @@ async def _execute_travel_parity_pipeline(
                 db,
                 msg_type="QUOTE_CARD",
                 content=(
-                    f"已完成 {origin}↔{destination} ({depart_date}) 实时渠道探测，当前未获取到可核验实时报价（Runa 绝不编造模拟价格）：\n"
+                    f"{itinerary_block}"
+                    f"已完成 {route_label} ({depart_date}) 实时渠道探测，当前未获取到可核验实时报价（Runa 绝不编造模拟价格）：\n"
                     f"{disclosure_text}\n"
                     f"{(weather_info or {}).get('summary', '')}"
                 ).strip(),
                 card_payload={
                     "task_id": task.id,
-                    "title": f"{origin}↔{destination} 实时渠道探测结果（待补充登录态/重试）",
+                    "title": f"{route_label} 实时渠道探测结果（待补充登录态/重试）",
                     "origin": origin,
                     "destination": destination,
+                    "transport_mode": transport_mode,
                     "passenger_count": pax,
-                    "budget_limit_cny": float(bgt),
+                    "budget_limit_cny": float(bgt) if bgt is not None else None,
+                    "itinerary_plan": itinerary_plan,
                     "recommended_total_cny": 0.0,
                     "items": [],
                     "quotes": [],
@@ -1100,20 +1149,38 @@ async def _execute_travel_parity_pipeline(
         "recommended_total_cny": float(parity.total_estimated_cny),
         "public_baseline_total_cny": float(parity.public_baseline_total_cny),
         "member_savings_cny": float(parity.member_savings_cny),
-        "budget_limit_cny": float(bgt),
-        "budget_saved_cny": float(budget_saved),
+        "budget_limit_cny": float(bgt) if bgt is not None else None,
+        "budget_saved_cny": float(budget_saved) if budget_saved is not None else None,
+        "itinerary_plan": itinerary_plan,
         "weather_summary": (weather_info or {}).get("summary"),
         "uncovered_sources": disclosures,
         "remediation_actions": [],
     }
 
+    plat_cn = {
+        "12306": "铁路12306",
+        "ctrip": "携程旅行",
+        "fliggy": "飞猪旅行",
+        "meituan": "美团酒店",
+        "atour": "亚朵官方",
+        "qunar": "去哪儿网",
+    }
+    spec_align_label = f"{pax}成人含税对齐" if pax is not None else "同规格含税对齐"
+    savings_parts = [f"会员专享节省：¥{parity.member_savings_cny}"]
+    if budget_saved is not None:
+        savings_parts.append(f"预算结余：¥{budget_saved}")
+    savings_line = " | ".join(savings_parts)
+
     if emit_wechat:
-        covered_plats = "、".join(sorted({q.platform.upper() for q in parity.verified_quotes}))
+        covered_plats = "、".join(
+            sorted({plat_cn.get(q.platform.lower(), q.platform) for q in parity.verified_quotes})
+        )
         uncovered_note = f"\n未覆盖/待授权说明：{'；'.join(disclosures[:3])}" if disclosures else ""
         quote_card_text = (
-            f"已完成 {covered_plats} 跨平台同规格核价（{pax}成人含税对齐）：\n"
+            f"{itinerary_block}"
+            f"已完成 {covered_plats} 跨平台同规格核价（{spec_align_label}）：\n"
             f"最优方案：{parity.recommended_summary}\n"
-            f"会员专享节省：¥{parity.member_savings_cny} | 预算结余：¥{budget_saved}\n"
+            f"{savings_line}\n"
             f"{(weather_info or {}).get('summary', '')}{uncovered_note}"
         ).strip()
         q_msg = await _emit_wechat_message(
@@ -1122,15 +1189,17 @@ async def _execute_travel_parity_pipeline(
             content=quote_card_text,
             card_payload={
                 "task_id": task.id,
-                "title": f"{origin}↔{destination} 跨平台同规格比价结果",
+                "title": f"{route_label} 跨平台同规格比价结果",
                 "origin": origin,
                 "destination": destination,
+                "transport_mode": transport_mode,
                 "passenger_count": pax,
-                "budget_limit_cny": float(bgt),
+                "budget_limit_cny": float(bgt) if bgt is not None else None,
                 "recommended_total_cny": float(parity.total_estimated_cny),
                 "public_baseline_total_cny": float(parity.public_baseline_total_cny),
                 "member_savings_cny": float(parity.member_savings_cny),
-                "budget_saved_cny": float(budget_saved),
+                "budget_saved_cny": float(budget_saved) if budget_saved is not None else None,
+                "itinerary_plan": itinerary_plan,
                 "recommended_bundle_summary": parity.recommended_summary,
                 "weather_info": weather_info,
                 "items": [serialize_quote(q) for q in parity.verified_quotes],
@@ -1156,8 +1225,9 @@ async def _execute_travel_parity_pipeline(
     stp_gate = _find_step(task, "sentinel_approval_gate")
     stp_submit = _find_step(task, "submit_travel_orders")
 
+    pax_parenthetical = f" ({pax}成人)" if pax is not None else ""
     approval_summary = (
-        f"锁定 {origin}↔{destination} ({pax}成人) 最优组合：{parity.recommended_summary}。"
+        f"锁定 {route_label}{pax_parenthetical} 最优组合：{parity.recommended_summary}。"
         "仅锁定席位/房态生成待付订单，零自动扣款。"
     )
     approval = issue_approval_ticket(
@@ -1186,25 +1256,28 @@ async def _execute_travel_parity_pipeline(
 
     prev = transition_task_atomic(db, task, "WAITING_APPROVAL")
     short_code = new_short_code(4)
+    bgt_parenthetical = (
+        f"（预算上限 ¥{bgt}）" if bgt is not None else "（仅锁待付订单 · 零自动扣款）"
+    )
 
     if emit_wechat:
         apr_msg = await _emit_wechat_message(
             db,
             msg_type="APPROVAL_CARD",
             content=(
-                f"【Sentinel L3 交易锁单审批】总额 ¥{approval.amount_cny}（预算上限 ¥{bgt}），"
+                f"【安全门禁三级 · 交易锁单审批】总额 ¥{approval.amount_cny}{bgt_parenthetical}，"
                 f"参数指纹 sha256:{approval.params_hash[:10]}，请本人确认后执行幂等锁单。"
             ),
             card_payload={
                 "approval_id": approval.id,
                 "task_id": task.id,
-                "title": f"Sentinel 一次性参数绑定锁单审批 ({origin}↔{destination})",
+                "title": f"一次性参数绑定锁单审批 ({route_label})",
                 "summary": approval_summary,
                 "action_type": approval.action_type,
                 "risk_level": approval.risk_level,
                 "short_code": short_code,
                 "amount_cny": float(approval.amount_cny),
-                "budget_limit_cny": float(bgt),
+                "budget_limit_cny": float(bgt) if bgt is not None else None,
                 "params_hash": approval.params_hash,
                 "approval_nonce": approval.approval_nonce,
                 "reprice_status": "PASSED",
@@ -1317,7 +1390,7 @@ async def handle_approval_decision(
     constraints = dict(task.constraints_json or {})
     allow_degrade = bool(constraints.get("allow_public_degrade", False))
 
-    # Mandatory Pre-Commit Repricing Check
+    # Mandatory Pre-Commit Repricing Check (Live or Simulation)
     reprice = await reprice_before_commit_async(
         db, task=task, approval=approval, allow_public_degrade=allow_degrade
     )
@@ -1372,20 +1445,22 @@ async def handle_approval_decision(
             db,
             msg_type="APPROVAL_CARD",
             content=(
-                f"【二次核价涨价熔断 · 换发新审批单】返程实时舱位上浮，总价由 ¥{reprice.previous_amount_cny} "
+                f"【二次核价涨价熔断 · 换发新审批单】实时房态/舱位价格上浮，总价由 ¥{reprice.previous_amount_cny} "
                 f"变为 ¥{reprice.current_amount_cny}。旧单已作废（零扣款），请确认新审批单 {new_apr.id}。"
             ),
             card_payload={
                 "approval_id": new_apr.id,
                 "replaced_approval_id": approval.id,
                 "task_id": task.id,
-                "title": "二次核价重签审批单 (Sentinel 参数漂移保护)",
+                "title": "二次核价重签审批单 (参数漂移保护)",
                 "summary": new_summary,
                 "action_type": new_apr.action_type,
                 "risk_level": new_apr.risk_level,
                 "amount_cny": float(new_apr.amount_cny),
                 "previous_amount_cny": float(reprice.previous_amount_cny),
-                "budget_limit_cny": float(task.budget_limit_cny or runtime_config.default_budget_limit_cny),
+                "budget_limit_cny": (
+                    float(task.budget_limit_cny) if task.budget_limit_cny is not None else None
+                ),
                 "params_hash": new_apr.params_hash,
                 "approval_nonce": new_apr.approval_nonce,
                 "reprice_status": "REPRICED_NEW_APPROVAL",
@@ -1427,21 +1502,31 @@ async def handle_approval_decision(
 
     bound_params = approval.canonical_params_json or {}
     items: list[dict[str, Any]] = list(bound_params.get("items") or [])
-    passengers = list(bound_params.get("passengers") or ["张* (成人)", "李* (成人)"])
+    passengers = list(bound_params.get("passengers") or ["本人实名预订人"])
     fault = (task.fault_injection or "").strip().lower()
     simulate_timeout = fault == "timeout_on_submit"
     simulate_partial_hotel = fault == "partial_hotel_sold_out"
+
+    plat_cn = {
+        "12306": "铁路12306",
+        "ctrip": "携程旅行",
+        "fliggy": "飞猪旅行",
+        "meituan": "美团酒店",
+        "atour": "亚朵官方",
+        "qunar": "去哪儿网",
+    }
 
     # In LIVE mode (without fault injection), never fabricate fake upstream order numbers!
     # Prepare real official pre-filled checkout links and hand off to user for L4 native confirmation/payment.
     if (runtime_config.travel_connector_mode or "live").strip().lower() != "simulation" and not fault:
         live_orders: list[ExternalOrder] = []
         checkout_links: list[dict[str, Any]] = []
-        orig_city = str(constraints.get("origin", "杭州"))
-        dest_city = str(constraints.get("destination", "成都"))
-        dep_date = str(constraints.get("depart_date", "2026-12-18"))
-        ret_date = str(constraints.get("return_date", dep_date))
-        pax_cnt = int(constraints.get("passenger_count", len(passengers) or 1))
+        orig_city = str(constraints.get("origin") or "")
+        dest_city = str(constraints.get("destination") or "目的地")
+        dep_date = str(constraints.get("depart_date") or "2026-12-31")
+        ret_date = str(constraints.get("return_date") or dep_date)
+        raw_pax_cnt = constraints.get("passenger_count")
+        pax_cnt = int(raw_pax_cnt) if raw_pax_cnt is not None else 1
 
         for idx, item in enumerate(items, start=1):
             platform = str(item["platform"])
@@ -1515,7 +1600,7 @@ async def handle_approval_decision(
             **(task.result_summary_json or {}),
             "pending_human_takeover": {
                 "takeover_type": "REAL_PAYMENT_HANDOFF",
-                "reason": "Sentinel L4 资金安全边界：已生成各平台官方预填下单入口，请本人在官方页面核对实名乘车人并完成最终支付。",
+                "reason": "资金安全边界：已生成各平台官方预填下单入口，请本人在官方页面核对入住/乘车人并完成最终支付。",
                 "checkout_urls": checkout_links,
             },
         }
@@ -1533,14 +1618,14 @@ async def handle_approval_decision(
             },
         )
         link_lines = "\n".join(
-            f"• [{c['platform'].upper()}] {c['title']} (¥{c['amount_cny']:.2f})\n  {c['url']}"
+            f"• [{plat_cn.get(c['platform'].lower(), c['platform'])}] {c['title']} (¥{c['amount_cny']:.2f})\n  {c['url']}"
             for c in checkout_links
         )
         await _emit_wechat_message(
             db,
             msg_type="HUMAN_TAKEOVER_CARD",
             content=(
-                f"【Sentinel L4 官方原生下单与支付交接】您的审批已通过二次核价（总额 ¥{approval.amount_cny}）。\n"
+                f"【官方原生下单与支付交接】您的审批已通过二次核价（总额 ¥{approval.amount_cny}）。\n"
                 f"为保障资金与实名信息安全，Runa 绝不模拟伪造订单或代输支付密码，请点击以下官方直达链接完成最后确认与付款：\n{link_lines}"
             ),
             card_payload={
@@ -1586,7 +1671,7 @@ async def handle_approval_decision(
         item_id = str(item["item_id"])
         title = str(item["title"])
         amt = Decimal(str(item["final_price"])).quantize(Decimal("0.01"))
-        s_date = str(item.get("service_date", "2026-12-18"))
+        s_date = str(item.get("service_date", "2026-12-31"))
         sub_step_key = f"submit_{item_type}_{idx}"
 
         idem_key = build_idempotency_key(
@@ -1672,7 +1757,7 @@ async def handle_approval_decision(
     if timed_out:
         if stp_submit:
             stp_submit.status = "UNKNOWN_OUTCOME"
-            stp_submit.error_detail = "外部下单接口网络超时 ReadTimeout (HTTP 504)，已冻结重试等待先查后试对账"
+            stp_submit.error_detail = "外部下单接口网络超时，已冻结重试等待先查后试对账"
             await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_submit))
 
         prev = transition_task_atomic(
@@ -1680,7 +1765,7 @@ async def handle_approval_decision(
             task,
             "UNKNOWN_OUTCOME",
             error_code="UPSTREAM_SUBMIT_TIMEOUT",
-            error_message="下单请求响应超时，真实出单结果未知，严禁盲目重试，请触发 /reconcile 先查后试对账。",
+            error_message="下单请求响应超时，真实出单结果未知，严禁盲目重试，请触发先查后试对账。",
         )
         record_audit_log(
             db,
@@ -1699,8 +1784,8 @@ async def handle_approval_decision(
             db,
             msg_type="ALERT_CARD",
             content=(
-                "【网络超时保护 · 已冻结自动重试】提交锁单请求时遭遇上游网关超时，任务已进入 UNKNOWN_OUTCOME 状态。"
-                "为确保 100% 零重复下单，系统严禁盲目重发，正在等待独立对账器（Reconciler）执行先查后试反查。"
+                "【网络超时保护 · 已冻结自动重试】提交锁单请求时遭遇上游网关超时，任务已进入超时待对账状态。"
+                "为确保 100% 零重复下单，系统严禁盲目重发，正在等待独立对账器执行先查后试反查。"
             ),
             card_payload={
                 "alert_type": "ORDER_SUBMIT_TIMEOUT_UNKNOWN_OUTCOME",
@@ -1765,7 +1850,10 @@ async def handle_approval_decision(
     verified_total = sum((o.amount_cny for o in created_orders), Decimal("0.00")).quantize(
         Decimal("0.01")
     )
-    bgt = task.budget_limit_cny or runtime_config.default_budget_limit_cny
+    bgt: Decimal | None = task.budget_limit_cny
+    budget_saved_receipt: Decimal | None = (
+        (bgt - verified_total).quantize(Decimal("0.01")) if bgt is not None else None
+    )
 
     res_summary = dict(task.result_summary_json or {})
     res_summary["external_order_nos"] = [
@@ -1774,7 +1862,7 @@ async def handle_approval_decision(
     res_summary["verified_total_cny"] = float(verified_total)
     if partial_sold_out:
         res_summary["remediation_actions"] = [
-            "目标亚朵S酒店瞬时满房未锁单，交通票已核验锁定，建议补订同商圈全季太古里店（¥720/2晚）"
+            "目标酒店瞬时满房未锁单，其余预订项已核验锁定，建议补订同商圈备选酒店"
         ]
     task.result_summary_json = res_summary
 
@@ -1792,31 +1880,40 @@ async def handle_approval_decision(
         },
     )
 
-    order_pairs = ", ".join(
-        f"{o.platform.upper()}: {o.external_order_no}" for o in created_orders if o.external_order_no
+    order_pairs = "，".join(
+        f"{plat_cn.get(o.platform.lower(), o.platform)}: {o.external_order_no}"
+        for o in created_orders
+        if o.external_order_no
+    )
+    budget_saved_text = (
+        f"（预算结余 ¥{budget_saved_receipt:.2f}）"
+        if budget_saved_receipt is not None
+        else "（待本人支付确认，零自动扣款）"
     )
     receipt_msg = await _emit_wechat_message(
         db,
         msg_type="ORDER_RECEIPT_CARD",
         content=(
-            f"【Independent Verifier 独立核验通过】已核实外部真实订单（{order_pairs}），"
-            f"核验总额 ¥{verified_total}（预算结余 ¥{(bgt - verified_total):.2f}）。"
-            "您可将本次成功轨迹一键沉淀为可复用版本化 Skill！"
+            f"【独立结果核验通过】已核实外部真实待付订单（{order_pairs}），"
+            f"核验总额 ¥{verified_total}{budget_saved_text}。"
+            "您可将本次成功轨迹一键沉淀为可复用版本化技能！"
         ),
         card_payload={
             "task_id": task.id,
             "approval_id": approval.id,
-            "title": "独立核验订单凭证卡 (Independent Verifier Passed)",
+            "title": "独立核验订单凭证卡",
             "status": "PARTIAL_VERIFIED" if partial_sold_out else "VERIFIED",
             "verification_badge": "INDEPENDENT_VERIFIER_PASSED",
             "environment": "SANDBOX_SIMULATION",
             "total_amount_cny": float(verified_total),
-            "budget_limit_cny": float(bgt),
-            "budget_saved_cny": float((bgt - verified_total).quantize(Decimal("0.01"))),
+            "budget_limit_cny": float(bgt) if bgt is not None else None,
+            "budget_saved_cny": (
+                float(budget_saved_receipt) if budget_saved_receipt is not None else None
+            ),
             "orders": [serialize_external_order(o) for o in created_orders],
             "evidences": evidences,
             "verified_at": to_iso8601(now_cst()),
-            "crystallize_hint": "可前往控制台或调用 crystallize-skill 沉淀为复用技能",
+            "crystallize_hint": "可前往控制台或调用技能沉淀接口保存为复用技能",
         },
         task_id=task.id,
         approval_id=approval.id,
@@ -2207,6 +2304,19 @@ def crystallize_skill_from_task(
     ]
     perms = sorted({f"{s.risk_level}:{s.tool_name}" for s in task.steps})
 
+    schema_properties: dict[str, Any] = {}
+    if c.get("origin"):
+        schema_properties["origin"] = {"type": "string", "default": c["origin"]}
+    if c.get("destination"):
+        schema_properties["destination"] = {"type": "string", "default": c["destination"]}
+    if c.get("passenger_count") is not None:
+        schema_properties["passenger_count"] = {"type": "integer", "default": c["passenger_count"]}
+    if task.budget_limit_cny is not None:
+        schema_properties["budget_limit_cny"] = {
+            "type": "number",
+            "default": float(task.budget_limit_cny),
+        }
+
     ts = now_cst()
     skill = Skill(
         id=new_id("skl"),
@@ -2214,20 +2324,12 @@ def crystallize_skill_from_task(
         version=norm_version,
         name=name or f"{task.title} (沉淀复用技能)",
         description=description
-        or f"自已核验任务 {task.id} 提炼的参数化确定性工作流，强制保留 Sentinel 审批与独立 Verifier 校验边界。",
+        or f"自已核验任务 {task.id} 提炼的参数化确定性工作流，强制保留安全审批与独立核验校验边界。",
         source_task_id=task.id,
         status="VERIFIED",
         input_schema_json={
             "type": "object",
-            "properties": {
-                "origin": {"type": "string", "default": c.get("origin", "杭州")},
-                "destination": {"type": "string", "default": c.get("destination", "成都")},
-                "passenger_count": {"type": "integer", "default": c.get("passenger_count", 2)},
-                "budget_limit_cny": {
-                    "type": "number",
-                    "default": float(task.budget_limit_cny or 4000.0),
-                },
-            },
+            "properties": schema_properties,
         },
         required_permissions_json=perms,
         workflow_template_json=workflow_tpl,
@@ -2280,19 +2382,23 @@ async def execute_skill_replay(
     elif "12306" in skill.slug and "budget_limit_cny" not in merged:
         orig = merged.get("origin", "杭州东")
         dest = merged.get("destination", "成都东")
-        pax = merged.get("passenger_count", 2)
-        raw_prompt = f"[Skill:{skill.slug}] 查一下明天 {orig} 到 {dest} 的高铁余票 ({pax}人，只看高铁)"
+        pax = merged.get("passenger_count")
+        pax_str = f" ({pax}人，只看高铁)" if pax is not None else " (只看高铁)"
+        raw_prompt = f"[Skill:{skill.slug}] 查一下明天 {orig} 到 {dest} 的高铁余票{pax_str}"
         explicit_budget = None
     else:
-        orig = merged.get("origin", "杭州")
-        dest = merged.get("destination", "成都")
-        pax = int(merged.get("passenger_count", 2))
-        bgt = float(merged.get("budget_limit_cny", 4000.0))
+        orig = merged.get("origin")
+        dest = merged.get("destination") or "目的地"
+        pax = merged.get("passenger_count")
+        bgt_raw = merged.get("budget_limit_cny")
+        explicit_budget = float(bgt_raw) if bgt_raw is not None else None
+        route_str = f"{orig}出发前往{dest}" if orig else f"前往{dest}自驾与住宿"
+        pax_str = f" {int(pax)}人" if pax is not None else ""
+        bgt_str = f"，预算{explicit_budget:.0f}元" if explicit_budget is not None else ""
         raw_prompt = (
-            f"[Skill:{skill.slug}@{skill.version}] {orig}出发前往{dest} {pax}人旅行，"
-            f"预算{bgt:.0f}元，跨平台同规格比价与锁单"
+            f"[Skill:{skill.slug}@{skill.version}] {route_str}{pax_str}旅行{bgt_str}，"
+            "跨平台同规格比价与锁单"
         )
-        explicit_budget = bgt
 
     task, _, _ = await create_and_run_task(
         db,

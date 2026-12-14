@@ -155,7 +155,7 @@ export function SentinelView({
               const countdown = computeCountdown(apr.expires_at, nowMs)
               const isPending = apr.status === 'PENDING' && !countdown.isExpired
               const amountNum = toNum(apr.amount_cny) ?? 0
-              const budgetNum = toNum(apr.budget_limit_cny) ?? 4000
+              const budgetNum = toNum(apr.budget_limit_cny)
               const isBusy = busyActionId === apr.id
 
               return (
@@ -209,11 +209,12 @@ export function SentinelView({
                         {formatCny(apr.amount_cny)}
                       </div>
                       <div className="text-meta mono-tabular">
-                        预算上限 {formatCny(budgetNum)} (
-                        {budgetNum > 0
-                          ? `${((amountNum / budgetNum) * 100).toFixed(1)}%`
-                          : '—'}
-                        )
+                        {budgetNum !== null && budgetNum > 0
+                          ? `预算上限 ${formatCny(budgetNum)} (${(
+                              (amountNum / budgetNum) *
+                              100
+                            ).toFixed(1)}%)`
+                          : '仅锁待付单 · 零自动扣款'}
                       </div>
                     </div>
 

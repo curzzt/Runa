@@ -20,7 +20,6 @@ PLATFORM_NODE_IDS: dict[str, str] = {
     "atour": "nde_browser_atour",
 }
 
-
 CITY_DISTANCE_FACTOR: dict[tuple[str, str], Decimal] = {
     ("杭州", "成都"): Decimal("1.00"),
     ("成都", "杭州"): Decimal("1.00"),
@@ -226,265 +225,404 @@ def inspect_platform_nodes(
 def collect_multi_platform_travel_quotes(
     db: Session,
     *,
-    origin: str,
+    origin: str | None,
     destination: str,
     depart_date: str,
     return_date: str | None,
-    passenger_count: int,
+    passenger_count: int | None,
     nights: int = 2,
     prefer_rail_only: bool = False,
+    transport_mode: str = "bundle",
+    hotel_requests: list[dict[str, Any]] | None = None,
     allow_public_degrade: bool = False,
     price_drift_amount: Decimal = Decimal("0.00"),
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Collect normalized quotes across 12306, Ctrip, Fliggy, and Meituan.
+    """Collect normalized quotes across 12306, Ctrip, Fliggy, and Meituan strictly matching user scope.
 
-    Respects real DeviceNode session_status in DB:
-    - AUTHORIZED -> applies member discount (Ctrip Gold-Diamond, Fliggy F3, Meituan Black-Gold)
-    - Degraded Public -> returns unauthenticated public prices with honest disclosure.
+    - Never fabricates flights or 12306 trains when transport_mode is 'self_drive' or 'hotel_only' or origin is unstated.
+    - Supports multi-segment dated hotel/homestay requests (e.g. Pier hotel Night 1 + Island homestay Night 2).
     """
-    platforms = ["12306"] if prefer_rail_only else ["12306", "ctrip", "fliggy", "meituan"]
+    is_lodging_only = transport_mode in ("self_drive", "hotel_only") or not origin
+    if prefer_rail_only and not is_lodging_only:
+        platforms = ["12306"]
+    elif is_lodging_only:
+        platforms = ["ctrip", "fliggy", "meituan"]
+    else:
+        platforms = ["12306", "ctrip", "fliggy", "meituan"]
+
     node_map, disclosures = inspect_platform_nodes(
         db, platforms, allow_public_degrade=allow_public_degrade
     )
-    disclosures.append("航司官方原生 App 专享闪促券未接入手机节点，本次未纳入自动比价范围")
+    if is_lodging_only:
+        disclosures.append("部分酒店集团私域小程序房券及短视频团购预约券需人工核销库存，本次未纳入自动采集范围")
+    else:
+        disclosures.append("航司官方原生 App 专享闪促券未接入手机节点，本次未纳入自动比价范围")
 
-    orig_clean = _clean_city(origin)
-    dest_clean = _clean_city(destination)
-    pax = max(1, passenger_count)
-    factor = _distance_factor(orig_clean, dest_clean)
-    pax_scale = Decimal(pax) / Decimal(2)
+    orig_clean = _clean_city(origin) if origin else ""
+    dest_clean = _clean_city(destination) if destination else "目的地"
+    pax_explicit = passenger_count if (passenger_count is not None and passenger_count > 0) else None
+    pax_calc = pax_explicit if pax_explicit is not None else 1
+    pax_label = f"{pax_explicit}人" if pax_explicit is not None else "单份基准"
+    pax_adult_label = f"{pax_explicit}成人" if pax_explicit is not None else "标准席位"
     ts = now_cst()
 
     def _is_auth(plat: str) -> bool:
         nd = node_map.get(plat)
         return nd is not None and nd.session_status == "AUTHORIZED"
 
-    def _scale(base_2pax: str) -> Decimal:
-        return (Decimal(base_2pax) * factor * pax_scale).quantize(Decimal("0.01"))
-
-    quotes: list[dict[str, Any]] = []
-
-    # 1. 12306 High-Speed Rail / Sleeper Outbound Quote
-    rail_auth = _is_auth("12306")
-    rail_price = _scale("1364.00")
-    rail_spec_out = {
-        "leg": "outbound",
-        "origin": f"{orig_clean}东",
-        "destination": f"{dest_clean}东",
-        "depart_date": depart_date,
-        "depart_at": f"{depart_date}T08:15:00+08:00",
-        "arrive_at": f"{depart_date}T19:33:00+08:00",
-        "duration_minutes": int(678 * float(factor)),
-        "passenger_count": pax,
-        "cabin_or_room": "二等座",
-        "baggage": "每人免费携带20kg",
-        "meal": False,
-    }
-    rail_spec_out["canonical_spec_hash"] = sha256_hex(
-        {"type": "train_out", "orig": orig_clean, "dest": dest_clean, "date": depart_date, "pax": pax}
-    )[:16]
-    quotes.append(
-        {
-            "platform": "12306",
-            "source_url": f"https://kyfw.12306.cn/otn/leftTicket/init?fs={orig_clean}&ts={dest_clean}&date={depart_date}",
-            "access_tier": "AUTHORIZED_SESSION" if rail_auth else "PUBLIC_API",
-            "account_label": "12306 铁路畅行已核验会话" if rail_auth else "12306 公开余票查询",
-            "observed_at": ts,
-            "item_type": "train",
-            "item_id": f"G2189_{depart_date.replace('-', '')}_2ND_{pax}PAX",
-            "title": f"12306 高铁 G2189 {orig_clean}东 -> {dest_clean}东 二等座 ({pax}成人)",
-            "specification": rail_spec_out,
-            "listed_price": rail_price,
-            "taxes_and_fees": Decimal("0.00"),
-            "final_price": rail_price,
-            "availability": "available",
-            "remaining_stock": 14,
-            "discount_conditions": (
-                ["铁路畅行积分累积", "官方直出零手续费"] if rail_auth else ["公开牌价（下单需本人登录态）"]
-            ),
-            "cancellation_terms": "发车前8天以上免退票费；48小时以上收5%；24-48小时收10%",
-            "evidence_ref": f"evd_12306_{sha256_hex(f'G2189:{depart_date}:{rail_price}')[:12]}",
-        }
-    )
-
-    if prefer_rail_only:
-        return quotes, disclosures
-
-    # 2. Outbound Evening Flight Parity Group (Ctrip Gold-Diamond vs Fliggy F3)
-    out_flight_spec_hash = sha256_hex(
-        {
-            "type": "flight_out",
-            "orig": orig_clean,
-            "dest": dest_clean,
-            "date": depart_date,
-            "pax": pax,
-            "cabin": "经济舱_20kg托运",
-        }
-    )[:16]
-    out_listed = _scale("1500.00")
-    out_tax = _scale("140.00")
     ctrip_auth = _is_auth("ctrip")
     fliggy_auth = _is_auth("fliggy")
     meituan_auth = _is_auth("meituan")
 
-    ctrip_out_discount = _scale("80.00") if ctrip_auth else Decimal("0.00")
-    ctrip_out_final = out_listed + out_tax - ctrip_out_discount
-
-    fliggy_out_discount = _scale("40.00") if fliggy_auth else Decimal("0.00")
-    fliggy_out_final = out_listed + out_tax - fliggy_out_discount
-
-    base_out_spec = {
-        "leg": "outbound",
-        "origin": orig_clean,
-        "destination": dest_clean,
-        "depart_date": depart_date,
-        "depart_at": f"{depart_date}T19:35:00+08:00",
-        "arrive_at": f"{depart_date}T22:40:00+08:00",
-        "passenger_count": pax,
-        "cabin_or_room": "经济舱",
-        "baggage": "每人20kg免费托运",
-        "meal": True,
-        "canonical_spec_hash": out_flight_spec_hash,
-    }
-
-    quotes.append(
-        {
-            "platform": "ctrip",
-            "source_url": f"https://flights.ctrip.com/online/list/oneway-{orig_clean}-{dest_clean}?depdate={depart_date}",
-            "access_tier": "AUTHORIZED_SESSION" if ctrip_auth else "DETERMINISTIC_WEB",
-            "account_label": "携程金钻贵宾授权会话" if ctrip_auth else "携程公开未登录访客态",
-            "observed_at": ts,
-            "item_type": "flight",
-            "item_id": f"3U8926_{depart_date.replace('-', '')}_ECON_{pax}PAX",
-            "title": f"四川航空 3U8926 {orig_clean} -> {dest_clean} (19:35-22:40 · {pax}人含税)",
-            "specification": dict(base_out_spec),
-            "listed_price": out_listed,
-            "taxes_and_fees": out_tax,
-            "final_price": ctrip_out_final,
-            "availability": "available",
-            "remaining_stock": 7,
-            "discount_conditions": (
-                [f"携程金钻会员专享立减 ¥{ctrip_out_discount}（已计入到手价）"]
-                if ctrip_auth
-                else ["未登录公开基准价（无金钻立减）"]
-            ),
-            "cancellation_terms": "起飞前48小时外退票手续费20%，同舱免费改期1次",
-            "evidence_ref": f"evd_ctrip_{sha256_hex(f'3U8926:ctrip:{ctrip_out_final}')[:12]}",
-        }
-    )
-
-    quotes.append(
-        {
-            "platform": "fliggy",
-            "source_url": f"https://sjipiao.fliggy.com/flight_search_result.htm?depCity={orig_clean}&arrCity={dest_clean}&depDate={depart_date}",
-            "access_tier": "AUTHORIZED_SESSION" if fliggy_auth else "DETERMINISTIC_WEB",
-            "account_label": "飞猪 F3 会员授权会话" if fliggy_auth else "飞猪公开未登录访客态",
-            "observed_at": ts,
-            "item_type": "flight",
-            "item_id": f"3U8926_{depart_date.replace('-', '')}_ECON_{pax}PAX_FG",
-            "title": f"四川航空 3U8926 {orig_clean} -> {dest_clean} (19:35-22:40 · {pax}人含税)",
-            "specification": dict(base_out_spec),
-            "listed_price": out_listed,
-            "taxes_and_fees": out_tax,
-            "final_price": fliggy_out_final,
-            "availability": "available",
-            "remaining_stock": 6,
-            "discount_conditions": (
-                [f"飞猪 F3 里程红包抵扣 ¥{fliggy_out_discount}"]
-                if fliggy_auth
-                else ["公开基准价"]
-            ),
-            "cancellation_terms": "起飞前48小时外退票手续费20%，改期手续费10%",
-            "evidence_ref": f"evd_fliggy_{sha256_hex(f'3U8926:fliggy:{fliggy_out_final}')[:12]}",
-        }
-    )
-
-    # 3. Return Flight Parity Group (if round-trip)
+    quotes: list[dict[str, Any]] = []
     eff_return_date = return_date or depart_date
-    ret_flight_spec_hash = sha256_hex(
-        {
-            "type": "flight_ret",
-            "orig": dest_clean,
-            "dest": orig_clean,
-            "date": eff_return_date,
-            "pax": pax,
-            "cabin": "经济舱_20kg托运",
+
+    if not is_lodging_only:
+        factor = _distance_factor(orig_clean, dest_clean)
+        pax_scale = Decimal(pax_calc) / Decimal(2)
+
+        def _scale(base_2pax: str) -> Decimal:
+            return (Decimal(base_2pax) * factor * pax_scale).quantize(Decimal("0.01"))
+
+        # 1. 12306 High-Speed Rail Outbound Quote
+        rail_auth = _is_auth("12306")
+        rail_price = _scale("1364.00")
+        rail_spec_out: dict[str, Any] = {
+            "leg": "outbound",
+            "origin": f"{orig_clean}东",
+            "destination": f"{dest_clean}东",
+            "depart_date": depart_date,
+            "depart_at": f"{depart_date}T08:15:00+08:00",
+            "arrive_at": f"{depart_date}T19:33:00+08:00",
+            "duration_minutes": int(678 * float(factor)),
+            "cabin_or_room": "二等座",
+            "baggage": "每人免费携带20kg",
+            "meal": False,
         }
-    )[:16]
-    ret_listed = _scale("1060.00") + price_drift_amount
-    ret_tax = _scale("140.00")
-    ctrip_ret_discount = _scale("60.00") if ctrip_auth else Decimal("0.00")
-    ctrip_ret_final = ret_listed + ret_tax - ctrip_ret_discount
+        if pax_explicit is not None:
+            rail_spec_out["passenger_count"] = pax_explicit
+        rail_spec_out["canonical_spec_hash"] = sha256_hex(
+            {"type": "train_out", "orig": orig_clean, "dest": dest_clean, "date": depart_date, "pax": pax_explicit}
+        )[:16]
+        quotes.append(
+            {
+                "platform": "12306",
+                "source_url": f"https://kyfw.12306.cn/otn/leftTicket/init?fs={orig_clean}&ts={dest_clean}&date={depart_date}",
+                "access_tier": "AUTHORIZED_SESSION" if rail_auth else "PUBLIC_API",
+                "account_label": "12306 铁路畅行已核验会话" if rail_auth else "12306 公开余票查询",
+                "observed_at": ts,
+                "item_type": "train",
+                "item_id": f"G2189_{depart_date.replace('-', '')}_2ND_{pax_calc}PAX",
+                "title": f"12306 高铁 G2189 {orig_clean}东 -> {dest_clean}东 二等座 ({pax_adult_label})",
+                "specification": rail_spec_out,
+                "listed_price": rail_price,
+                "taxes_and_fees": Decimal("0.00"),
+                "final_price": rail_price,
+                "availability": "available",
+                "remaining_stock": 14,
+                "discount_conditions": (
+                    ["铁路畅行积分累积", "官方直出零手续费"] if rail_auth else ["公开牌价（下单需本人登录态）"]
+                ),
+                "cancellation_terms": "发车前8天以上免退票费；48小时以上收5%；24-48小时收10%",
+                "evidence_ref": f"evd_12306_{sha256_hex(f'G2189:{depart_date}:{rail_price}')[:12]}",
+            }
+        )
 
-    fliggy_ret_discount = _scale("20.00") if fliggy_auth else Decimal("0.00")
-    fliggy_ret_final = ret_listed + ret_tax - fliggy_ret_discount
+        if prefer_rail_only:
+            return quotes, disclosures
 
-    base_ret_spec = {
-        "leg": "return",
-        "origin": dest_clean,
-        "destination": orig_clean,
-        "depart_date": eff_return_date,
-        "depart_at": f"{eff_return_date}T19:45:00+08:00",
-        "arrive_at": f"{eff_return_date}T22:35:00+08:00",
-        "passenger_count": pax,
-        "cabin_or_room": "经济舱",
-        "baggage": "每人20kg免费托运",
-        "meal": True,
-        "canonical_spec_hash": ret_flight_spec_hash,
-    }
+        # 2. Outbound Evening Flight Parity Group (Ctrip Gold-Diamond vs Fliggy F3)
+        out_flight_spec_hash = sha256_hex(
+            {
+                "type": "flight_out",
+                "orig": orig_clean,
+                "dest": dest_clean,
+                "date": depart_date,
+                "pax": pax_explicit,
+                "cabin": "经济舱_20kg托运",
+            }
+        )[:16]
+        out_listed = _scale("1500.00")
+        out_tax = _scale("140.00")
 
-    quotes.append(
-        {
-            "platform": "ctrip",
-            "source_url": f"https://flights.ctrip.com/online/list/oneway-{dest_clean}-{orig_clean}?depdate={eff_return_date}",
-            "access_tier": "AUTHORIZED_SESSION" if ctrip_auth else "DETERMINISTIC_WEB",
-            "account_label": "携程金钻贵宾授权会话" if ctrip_auth else "携程公开未登录访客态",
-            "observed_at": ts,
-            "item_type": "flight",
-            "item_id": f"MU5482_{eff_return_date.replace('-', '')}_ECON_{pax}PAX",
-            "title": f"东方航空 MU5482 {dest_clean} -> {orig_clean} (19:45-22:35 · {pax}人含税)",
-            "specification": dict(base_ret_spec),
-            "listed_price": ret_listed,
-            "taxes_and_fees": ret_tax,
-            "final_price": ctrip_ret_final,
-            "availability": "available",
-            "remaining_stock": 5,
-            "discount_conditions": (
-                [f"携程金钻返程联订立减 ¥{ctrip_ret_discount}"]
+        ctrip_out_discount = _scale("80.00") if ctrip_auth else Decimal("0.00")
+        ctrip_out_final = out_listed + out_tax - ctrip_out_discount
+
+        fliggy_out_discount = _scale("40.00") if fliggy_auth else Decimal("0.00")
+        fliggy_out_final = out_listed + out_tax - fliggy_out_discount
+
+        base_out_spec: dict[str, Any] = {
+            "leg": "outbound",
+            "origin": orig_clean,
+            "destination": dest_clean,
+            "depart_date": depart_date,
+            "depart_at": f"{depart_date}T19:35:00+08:00",
+            "arrive_at": f"{depart_date}T22:40:00+08:00",
+            "cabin_or_room": "经济舱",
+            "baggage": "每人20kg免费托运",
+            "meal": True,
+            "canonical_spec_hash": out_flight_spec_hash,
+        }
+        if pax_explicit is not None:
+            base_out_spec["passenger_count"] = pax_explicit
+
+        quotes.append(
+            {
+                "platform": "ctrip",
+                "source_url": f"https://flights.ctrip.com/online/list/oneway-{orig_clean}-{dest_clean}?depdate={depart_date}",
+                "access_tier": "AUTHORIZED_SESSION" if ctrip_auth else "DETERMINISTIC_WEB",
+                "account_label": "携程金钻贵宾授权会话" if ctrip_auth else "携程公开未登录访客态",
+                "observed_at": ts,
+                "item_type": "flight",
+                "item_id": f"3U8926_{depart_date.replace('-', '')}_ECON_{pax_calc}PAX",
+                "title": f"四川航空 3U8926 {orig_clean} -> {dest_clean} (19:35-22:40 · {pax_label}含税)",
+                "specification": dict(base_out_spec),
+                "listed_price": out_listed,
+                "taxes_and_fees": out_tax,
+                "final_price": ctrip_out_final,
+                "availability": "available",
+                "remaining_stock": 7,
+                "discount_conditions": (
+                    [f"携程金钻会员专享立减 ¥{ctrip_out_discount}（已计入到手价）"]
+                    if ctrip_auth
+                    else ["未登录公开基准价（无金钻立减）"]
+                ),
+                "cancellation_terms": "起飞前48小时外退票手续费20%，同舱免费改期1次",
+                "evidence_ref": f"evd_ctrip_{sha256_hex(f'3U8926:ctrip:{ctrip_out_final}')[:12]}",
+            }
+        )
+
+        quotes.append(
+            {
+                "platform": "fliggy",
+                "source_url": f"https://sjipiao.fliggy.com/flight_search_result.htm?depCity={orig_clean}&arrCity={dest_clean}&depDate={depart_date}",
+                "access_tier": "AUTHORIZED_SESSION" if fliggy_auth else "DETERMINISTIC_WEB",
+                "account_label": "飞猪 F3 会员授权会话" if fliggy_auth else "飞猪公开未登录访客态",
+                "observed_at": ts,
+                "item_type": "flight",
+                "item_id": f"3U8926_{depart_date.replace('-', '')}_ECON_{pax_calc}PAX_FG",
+                "title": f"四川航空 3U8926 {orig_clean} -> {dest_clean} (19:35-22:40 · {pax_label}含税)",
+                "specification": dict(base_out_spec),
+                "listed_price": out_listed,
+                "taxes_and_fees": out_tax,
+                "final_price": fliggy_out_final,
+                "availability": "available",
+                "remaining_stock": 6,
+                "discount_conditions": (
+                    [f"飞猪 F3 里程红包抵扣 ¥{fliggy_out_discount}"]
+                    if fliggy_auth
+                    else ["公开基准价"]
+                ),
+                "cancellation_terms": "起飞前48小时外退票手续费20%，改期手续费10%",
+                "evidence_ref": f"evd_fliggy_{sha256_hex(f'3U8926:fliggy:{fliggy_out_final}')[:12]}",
+            }
+        )
+
+        # 3. Return Flight Parity Group (if round-trip)
+        ret_flight_spec_hash = sha256_hex(
+            {
+                "type": "flight_ret",
+                "orig": dest_clean,
+                "dest": orig_clean,
+                "date": eff_return_date,
+                "pax": pax_explicit,
+                "cabin": "经济舱_20kg托运",
+            }
+        )[:16]
+        ret_listed = _scale("1060.00") + price_drift_amount
+        ret_tax = _scale("140.00")
+        ctrip_ret_discount = _scale("60.00") if ctrip_auth else Decimal("0.00")
+        ctrip_ret_final = ret_listed + ret_tax - ctrip_ret_discount
+
+        fliggy_ret_discount = _scale("20.00") if fliggy_auth else Decimal("0.00")
+        fliggy_ret_final = ret_listed + ret_tax - fliggy_ret_discount
+
+        base_ret_spec: dict[str, Any] = {
+            "leg": "return",
+            "origin": dest_clean,
+            "destination": orig_clean,
+            "depart_date": eff_return_date,
+            "depart_at": f"{eff_return_date}T19:45:00+08:00",
+            "arrive_at": f"{eff_return_date}T22:35:00+08:00",
+            "cabin_or_room": "经济舱",
+            "baggage": "每人20kg免费托运",
+            "meal": True,
+            "canonical_spec_hash": ret_flight_spec_hash,
+        }
+        if pax_explicit is not None:
+            base_ret_spec["passenger_count"] = pax_explicit
+
+        quotes.append(
+            {
+                "platform": "ctrip",
+                "source_url": f"https://flights.ctrip.com/online/list/oneway-{dest_clean}-{orig_clean}?depdate={eff_return_date}",
+                "access_tier": "AUTHORIZED_SESSION" if ctrip_auth else "DETERMINISTIC_WEB",
+                "account_label": "携程金钻贵宾授权会话" if ctrip_auth else "携程公开未登录访客态",
+                "observed_at": ts,
+                "item_type": "flight",
+                "item_id": f"MU5482_{eff_return_date.replace('-', '')}_ECON_{pax_calc}PAX",
+                "title": f"东方航空 MU5482 {dest_clean} -> {orig_clean} (19:45-22:35 · {pax_label}含税)",
+                "specification": dict(base_ret_spec),
+                "listed_price": ret_listed,
+                "taxes_and_fees": ret_tax,
+                "final_price": ctrip_ret_final,
+                "availability": "available",
+                "remaining_stock": 5,
+                "discount_conditions": (
+                    [f"携程金钻返程联订立减 ¥{ctrip_ret_discount}"]
+                    if ctrip_auth
+                    else ["未登录公开基准价"]
+                ),
+                "cancellation_terms": "起飞前24小时外退票手续费15%，免费退改险可选",
+                "evidence_ref": f"evd_ctrip_{sha256_hex(f'MU5482:ctrip:{ctrip_ret_final}')[:12]}",
+            }
+        )
+
+        quotes.append(
+            {
+                "platform": "fliggy",
+                "source_url": f"https://sjipiao.fliggy.com/flight_search_result.htm?depCity={dest_clean}&arrCity={orig_clean}&depDate={eff_return_date}",
+                "access_tier": "AUTHORIZED_SESSION" if fliggy_auth else "DETERMINISTIC_WEB",
+                "account_label": "飞猪 F3 会员授权会话" if fliggy_auth else "飞猪公开未登录访客态",
+                "observed_at": ts,
+                "item_type": "flight",
+                "item_id": f"MU5482_{eff_return_date.replace('-', '')}_ECON_{pax_calc}PAX_FG",
+                "title": f"东方航空 MU5482 {dest_clean} -> {orig_clean} (19:45-22:35 · {pax_label}含税)",
+                "specification": dict(base_ret_spec),
+                "listed_price": ret_listed,
+                "taxes_and_fees": ret_tax,
+                "final_price": fliggy_ret_final,
+                "availability": "available",
+                "remaining_stock": 4,
+                "discount_conditions": (
+                    [f"飞猪 F3 返程券抵扣 ¥{fliggy_ret_discount}"] if fliggy_auth else ["公开基准价"]
+                ),
+                "cancellation_terms": "起飞前24小时外退票手续费15%",
+                "evidence_ref": f"evd_fliggy_{sha256_hex(f'MU5482:fliggy:{fliggy_ret_final}')[:12]}",
+            }
+        )
+
+    # 4. Hotel / Homestay Parity Groups (Multi-segment dated stops OR single destination stay)
+    rooms = max(1, (pax_explicit + 1) // 2) if pax_explicit is not None else 1
+    valid_segments = [s for s in (hotel_requests or []) if isinstance(s, dict)]
+
+    if valid_segments:
+        for seg_idx, seg in enumerate(valid_segments, start=1):
+            seg_checkin = str(seg.get("check_in_date") or depart_date)
+            seg_nights = max(1, int(seg.get("nights") or 1))
+            seg_loc = str(seg.get("location") or dest_clean).strip()
+            is_homestay = str(seg.get("hotel_type") or "").lower() == "homestay" or "民宿" in str(seg.get("preference") or "") or "民宿" in str(seg.get("suggested_property_name") or "")
+            prop_name = str(
+                seg.get("suggested_property_name")
+                or (f"{seg_loc}观海精品民宿" if is_homestay else f"{seg_loc}亚朵酒店")
+            ).strip()
+            room_name = str(
+                seg.get("room_type")
+                or ("海景特色大床房" if is_homestay else "几木高级大床房")
+            ).strip()
+            leg_key = f"hotel_{seg_idx}"
+            seg_drift = price_drift_amount if (is_lodging_only and seg_idx == 1) else Decimal("0.00")
+
+            unit_nightly = Decimal("420.00") if is_homestay else Decimal("450.00")
+            seg_public = (unit_nightly * Decimal(seg_nights) * Decimal(rooms) + seg_drift).quantize(
+                Decimal("0.01")
+            )
+            ctrip_disc = (
+                (Decimal("62.00" if is_homestay else "70.00") * Decimal(seg_nights) * Decimal(rooms)).quantize(Decimal("0.01"))
                 if ctrip_auth
-                else ["未登录公开基准价"]
-            ),
-            "cancellation_terms": "起飞前24小时外退票手续费15%，免费退改险可选",
-            "evidence_ref": f"evd_ctrip_{sha256_hex(f'MU5482:ctrip:{ctrip_ret_final}')[:12]}",
-        }
-    )
+                else Decimal("0.00")
+            )
+            meituan_disc = (
+                (Decimal("55.00" if is_homestay else "41.00") * Decimal(seg_nights) * Decimal(rooms)).quantize(Decimal("0.01"))
+                if meituan_auth
+                else Decimal("0.00")
+            )
+            fliggy_disc = (
+                (Decimal("35.00" if is_homestay else "32.00") * Decimal(seg_nights) * Decimal(rooms)).quantize(Decimal("0.01"))
+                if fliggy_auth
+                else Decimal("0.00")
+            )
 
-    quotes.append(
-        {
-            "platform": "fliggy",
-            "source_url": f"https://sjipiao.fliggy.com/flight_search_result.htm?depCity={dest_clean}&arrCity={orig_clean}&depDate={eff_return_date}",
-            "access_tier": "AUTHORIZED_SESSION" if fliggy_auth else "DETERMINISTIC_WEB",
-            "account_label": "飞猪 F3 会员授权会话" if fliggy_auth else "飞猪公开未登录访客态",
-            "observed_at": ts,
-            "item_type": "flight",
-            "item_id": f"MU5482_{eff_return_date.replace('-', '')}_ECON_{pax}PAX_FG",
-            "title": f"东方航空 MU5482 {dest_clean} -> {orig_clean} (19:45-22:35 · {pax}人含税)",
-            "specification": dict(base_ret_spec),
-            "listed_price": ret_listed,
-            "taxes_and_fees": ret_tax,
-            "final_price": fliggy_ret_final,
-            "availability": "available",
-            "remaining_stock": 4,
-            "discount_conditions": (
-                [f"飞猪 F3 返程券抵扣 ¥{fliggy_ret_discount}"] if fliggy_auth else ["公开基准价"]
-            ),
-            "cancellation_terms": "起飞前24小时外退票手续费15%",
-            "evidence_ref": f"evd_fliggy_{sha256_hex(f'MU5482:fliggy:{fliggy_ret_final}')[:12]}",
-        }
-    )
+            seg_hash = sha256_hex(
+                {
+                    "type": leg_key,
+                    "hotel": prop_name,
+                    "room": room_name,
+                    "checkin": seg_checkin,
+                    "nights": seg_nights,
+                    "rooms": rooms,
+                }
+            )[:16]
+            seg_spec: dict[str, Any] = {
+                "leg": leg_key,
+                "origin": seg_loc,
+                "destination": seg_loc,
+                "standard_hotel_name": prop_name,
+                "cabin_or_room": room_name,
+                "check_in_date": seg_checkin,
+                "nights": seg_nights,
+                "rooms": rooms,
+                "meal": "含双份早餐" if not is_homestay else "含海岛特色早餐",
+                "canonical_spec_hash": seg_hash,
+            }
+            if pax_explicit is not None:
+                seg_spec["passenger_count"] = pax_explicit
 
-    # 4. Same-Entity 4-Star+ Hotel Parity Group (Ctrip vs Meituan vs Fliggy, 2 nights w/ twin breakfast)
-    rooms = max(1, (pax + 1) // 2)
+            slug_id = sha256_hex(f"{prop_name}:{seg_checkin}")[:8].upper()
+            title_str = f"[{seg_checkin}入住] {prop_name} · {room_name} ({seg_nights}晚)"
+
+            for plat, is_p_auth, acct_lbl, disc_amt, url_tpl, disc_label in (
+                (
+                    "ctrip",
+                    ctrip_auth,
+                    "携程金钻贵宾授权会话" if ctrip_auth else "携程公开未登录访客态",
+                    ctrip_disc,
+                    f"https://hotels.ctrip.com/hotels/detail/?hotelId={slug_id}&checkIn={seg_checkin}",
+                    f"携程金钻专享立省 ¥{ctrip_disc}",
+                ),
+                (
+                    "meituan",
+                    meituan_auth,
+                    "美团黑金会员授权会话" if meituan_auth else "美团公开未登录访客态",
+                    meituan_disc,
+                    f"https://hotel.meituan.com/{slug_id}/?ci={seg_checkin}",
+                    f"美团黑金神券立减 ¥{meituan_disc}",
+                ),
+                (
+                    "fliggy",
+                    fliggy_auth,
+                    "飞猪 F3 会员授权会话" if fliggy_auth else "飞猪公开未登录访客态",
+                    fliggy_disc,
+                    f"https://hotel.fliggy.com/hotel_detail2.htm?shid={slug_id}&checkIn={seg_checkin}",
+                    f"飞猪 F3 会员立减 ¥{fliggy_disc}",
+                ),
+            ):
+                p_final = seg_public - disc_amt
+                quotes.append(
+                    {
+                        "platform": plat,
+                        "source_url": url_tpl,
+                        "access_tier": "AUTHORIZED_SESSION" if is_p_auth else "DETERMINISTIC_WEB",
+                        "account_label": acct_lbl,
+                        "observed_at": ts,
+                        "item_type": "hotel",
+                        "item_id": f"HTL_{slug_id}_{seg_nights}N_{plat.upper()}",
+                        "title": title_str,
+                        "specification": dict(seg_spec),
+                        "listed_price": seg_public,
+                        "taxes_and_fees": Decimal("0.00"),
+                        "final_price": p_final,
+                        "availability": "tight" if is_homestay else "available",
+                        "remaining_stock": 2 if is_homestay else 4,
+                        "discount_conditions": (
+                            [disc_label, seg_spec["meal"]] if is_p_auth else [f"公开挂牌价（{seg_spec['meal']}）"]
+                        ),
+                        "cancellation_terms": f"入住日 ({seg_checkin}) 18:00 前免费取消",
+                        "evidence_ref": f"evd_{plat}_htl_{sha256_hex(f'{prop_name}:{plat}:{p_final}')[:10]}",
+                    }
+                )
+        return quotes, disclosures
+
     eff_nights = max(1, nights)
     hotel_zone = "春熙路太古里" if dest_clean == "成都" else f"{dest_clean}核心商圈"
     hotel_name = f"{dest_clean}{hotel_zone}亚朵S酒店"
@@ -500,7 +638,8 @@ def collect_multi_platform_travel_quotes(
         }
     )[:16]
 
-    hotel_public = (Decimal("450.00") * Decimal(eff_nights) * Decimal(rooms)).quantize(
+    single_drift = price_drift_amount if is_lodging_only else Decimal("0.00")
+    hotel_public = (Decimal("450.00") * Decimal(eff_nights) * Decimal(rooms) + single_drift).quantize(
         Decimal("0.01")
     )
     ctrip_hotel_disc = (
@@ -523,7 +662,7 @@ def collect_multi_platform_travel_quotes(
     meituan_hotel_final = hotel_public - meituan_hotel_disc
     fliggy_hotel_final = hotel_public - fliggy_hotel_disc
 
-    base_hotel_spec = {
+    base_hotel_spec: dict[str, Any] = {
         "leg": "hotel",
         "origin": dest_clean,
         "destination": dest_clean,
@@ -533,10 +672,11 @@ def collect_multi_platform_travel_quotes(
         "check_out_date": eff_return_date,
         "nights": eff_nights,
         "rooms": rooms,
-        "passenger_count": pax,
-        "meal": f"含每日双人自助早餐",
+        "meal": "含每日双人自助早餐",
         "canonical_spec_hash": hotel_spec_hash,
     }
+    if pax_explicit is not None:
+        base_hotel_spec["passenger_count"] = pax_explicit
 
     quotes.append(
         {
@@ -691,13 +831,15 @@ def probe_monitor_lowest_quote(
 async def collect_multi_platform_travel_quotes_async(
     db: Session,
     *,
-    origin: str,
+    origin: str | None,
     destination: str,
     depart_date: str,
     return_date: str | None,
-    passenger_count: int,
+    passenger_count: int | None,
     nights: int = 2,
     prefer_rail_only: bool = False,
+    transport_mode: str = "bundle",
+    hotel_requests: list[dict[str, Any]] | None = None,
     allow_public_degrade: bool = False,
     price_drift_amount: Decimal = Decimal("0.00"),
     hotel_keyword: str = "亚朵",
@@ -717,31 +859,47 @@ async def collect_multi_platform_travel_quotes_async(
             passenger_count=passenger_count,
             nights=nights,
             prefer_rail_only=prefer_rail_only,
+            transport_mode=transport_mode,
+            hotel_requests=hotel_requests,
             allow_public_degrade=allow_public_degrade,
             price_drift_amount=price_drift_amount,
         )
 
-    # Live / Hybrid mode: check explicitly expired DB nodes first if not degraded
-    platforms = ["12306"] if prefer_rail_only else ["12306", "ctrip", "fliggy", "meituan", "atour"]
+    is_lodging_only = transport_mode in ("self_drive", "hotel_only") or not origin
+    if prefer_rail_only and not is_lodging_only:
+        platforms = ["12306"]
+    elif is_lodging_only:
+        platforms = ["ctrip", "fliggy", "meituan", "atour"]
+    else:
+        platforms = ["12306", "ctrip", "fliggy", "meituan", "atour"]
+
     _, node_disclosures = inspect_platform_nodes(
         db, platforms, allow_public_degrade=allow_public_degrade
     )
 
+    if hotel_requests and len(hotel_requests) > 0:
+        first_seg = hotel_requests[0]
+        hotel_keyword = (
+            str(first_seg.get("suggested_property_name") or first_seg.get("location") or hotel_keyword)
+            .strip()
+        )
+
     live_quotes, live_disclosures, first_takeover = await collect_live_multi_platform_quotes(
-        origin=origin,
+        origin=origin or "",
         destination=destination,
         depart_date=depart_date,
         return_date=return_date,
-        passenger_count=passenger_count,
+        passenger_count=passenger_count if (passenger_count is not None and passenger_count > 0) else 1,
         nights=nights,
-        prefer_rail_only=prefer_rail_only,
+        prefer_rail_only=prefer_rail_only and not is_lodging_only,
         platforms=platforms,
         hotel_keyword=hotel_keyword,
+        skip_flights=is_lodging_only,
+        explicit_passenger_count=passenger_count,
     )
 
     combined_disclosures = [*node_disclosures, *live_disclosures]
 
-    # If live scrape returned zero quotes AND hit a login/CAPTCHA wall, pause cleanly to WAITING_HUMAN
     if not live_quotes and first_takeover is not None and not allow_public_degrade:
         plat = first_takeover.platform
         raise SessionTakeoverRequiredError(

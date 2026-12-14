@@ -60,6 +60,9 @@ CITY_CATALOG: dict[str, dict[str, Any]] = {
     "长沙": {"iata": "CSX", "ctrip_city_id": 206, "meituan_slug": "changsha", "rail_code": "CSQ"},
     "武汉": {"iata": "WUH", "ctrip_city_id": 477, "meituan_slug": "wuhan", "rail_code": "WHN"},
     "郑州": {"iata": "CGO", "ctrip_city_id": 559, "meituan_slug": "zhengzhou", "rail_code": "ZZF"},
+    "舟山": {"iata": "HSN", "ctrip_city_id": 19, "meituan_slug": "zhoushan", "rail_code": "HZH"},
+    "宁波": {"iata": "NGB", "ctrip_city_id": 375, "meituan_slug": "ningbo", "rail_code": "NGH"},
+    "海口": {"iata": "HAK", "ctrip_city_id": 42, "meituan_slug": "haikou", "rail_code": "VUQ"},
 }
 
 BUILTIN_12306_STATIONS: dict[str, str] = {
@@ -126,10 +129,12 @@ _BROWSER_HEADERS = {
 }
 
 
-def _clean_city(city: str) -> str:
+def _clean_city(city: str | None) -> str:
+    raw = re.sub(r"[（(].*?[）)]", "", city or "").strip()
+    if not raw:
+        return ""
     return (
-        (city or "")
-        .replace("东站", "")
+        raw.replace("东站", "")
         .replace("西站", "")
         .replace("南站", "")
         .replace("北站", "")
@@ -139,21 +144,20 @@ def _clean_city(city: str) -> str:
         .replace("北", "")
         .replace("西", "")
         .strip()
-        or "杭州"
     )
 
 
-def _city_info(city: str) -> dict[str, Any]:
+def _city_info(city: str | None) -> dict[str, Any]:
     clean = _clean_city(city)
-    return CITY_CATALOG.get(
-        clean,
-        {
-            "iata": "SHA",
-            "ctrip_city_id": 2,
-            "meituan_slug": clean,
-            "rail_code": _STATION_CACHE.get(city) or _STATION_CACHE.get(clean) or "HZH",
-        },
-    )
+    for known_key, info in CITY_CATALOG.items():
+        if clean == known_key or (known_key and known_key in (city or "")):
+            return info
+    return {
+        "iata": "SHA",
+        "ctrip_city_id": 2,
+        "meituan_slug": clean or "shanghai",
+        "rail_code": _STATION_CACHE.get(city or "") or _STATION_CACHE.get(clean) or "HZH",
+    }
 
 
 def _parse_price_decimal(val: Any) -> Decimal | None:
@@ -952,6 +956,7 @@ async def fetch_ctrip_live_quotes(
     passenger_count: int,
     nights: int,
     hotel_keyword: str = "亚朵",
+    skip_flights: bool = False,
     timeout_sec: float = 18.0,
 ) -> PlatformFetchResult:
     api_quotes = await _try_partner_api(
@@ -966,6 +971,7 @@ async def fetch_ctrip_live_quotes(
             "passenger_count": passenger_count,
             "nights": nights,
             "hotel_keyword": hotel_keyword,
+            "skip_flights": skip_flights,
         },
         timeout_sec=timeout_sec,
     )
@@ -989,47 +995,48 @@ async def fetch_ctrip_live_quotes(
     )
 
     try:
-        xhr, cur_url, title, body = await _playwright_scrape_page(
-            "ctrip",
-            flight_url,
-            xhr_url_keywords=("batchsearch", "flightsearch", "searchlist", "products"),
-            timeout_sec=timeout_sec,
-        )
-        wall = detect_auth_or_captcha_wall(cur_url, title, body)
-        if wall.detected:
-            return PlatformFetchResult(
-                platform="ctrip",
-                quotes=[],
-                disclosures=[f"携程旅行：{wall.reason}（请运行 `python scripts/login_platform.py --platform ctrip` 完成本人登录）"],
-                takeover_required=True,
-                takeover_status="LOCKED_CAPTCHA" if wall.kind == "CAPTCHA_REQUIRED" else "EXPIRED",
-                takeover_reason=wall.reason,
+        if not skip_flights and origin:
+            xhr, cur_url, title, body = await _playwright_scrape_page(
+                "ctrip",
+                flight_url,
+                xhr_url_keywords=("batchsearch", "flightsearch", "searchlist", "products"),
+                timeout_sec=timeout_sec,
             )
-        f_quotes = extract_flights_from_xhr_payloads(
-            xhr,
-            platform="ctrip",
-            origin=origin,
-            destination=destination,
-            depart_date=depart_date,
-            leg="outbound",
-            passenger_count=passenger_count,
-            source_url=flight_url,
-            is_authorized=is_auth,
-        ) or extract_quotes_from_dom_text(
-            body,
-            platform="ctrip",
-            item_type="flight",
-            origin=origin,
-            destination=destination,
-            depart_date=depart_date,
-            return_date=return_date,
-            nights=nights,
-            passenger_count=passenger_count,
-            source_url=flight_url,
-            is_authorized=is_auth,
-            leg="outbound",
-        )
-        quotes.extend(f_quotes)
+            wall = detect_auth_or_captcha_wall(cur_url, title, body)
+            if wall.detected:
+                return PlatformFetchResult(
+                    platform="ctrip",
+                    quotes=[],
+                    disclosures=[f"携程旅行：{wall.reason}（请运行 `python scripts/login_platform.py --platform ctrip` 完成本人登录）"],
+                    takeover_required=True,
+                    takeover_status="LOCKED_CAPTCHA" if wall.kind == "CAPTCHA_REQUIRED" else "EXPIRED",
+                    takeover_reason=wall.reason,
+                )
+            f_quotes = extract_flights_from_xhr_payloads(
+                xhr,
+                platform="ctrip",
+                origin=origin,
+                destination=destination,
+                depart_date=depart_date,
+                leg="outbound",
+                passenger_count=passenger_count,
+                source_url=flight_url,
+                is_authorized=is_auth,
+            ) or extract_quotes_from_dom_text(
+                body,
+                platform="ctrip",
+                item_type="flight",
+                origin=origin,
+                destination=destination,
+                depart_date=depart_date,
+                return_date=return_date,
+                nights=nights,
+                passenger_count=passenger_count,
+                source_url=flight_url,
+                is_authorized=is_auth,
+                leg="outbound",
+            )
+            quotes.extend(f_quotes)
 
         h_xhr, h_url, h_title, h_body = await _playwright_scrape_page(
             "ctrip",
@@ -1085,6 +1092,7 @@ async def fetch_fliggy_live_quotes(
     passenger_count: int,
     nights: int,
     hotel_keyword: str = "亚朵",
+    skip_flights: bool = False,
     timeout_sec: float = 18.0,
 ) -> PlatformFetchResult:
     api_quotes = await _try_partner_api(
@@ -1099,6 +1107,7 @@ async def fetch_fliggy_live_quotes(
             "passenger_count": passenger_count,
             "nights": nights,
             "hotel_keyword": hotel_keyword,
+            "skip_flights": skip_flights,
         },
         timeout_sec=timeout_sec,
     )
@@ -1120,47 +1129,48 @@ async def fetch_fliggy_live_quotes(
     )
 
     try:
-        xhr, cur_url, title, body = await _playwright_scrape_page(
-            "fliggy",
-            flight_url,
-            xhr_url_keywords=("searchflight", "mtop.trip", "flight", "cheapflight"),
-            timeout_sec=timeout_sec,
-        )
-        wall = detect_auth_or_captcha_wall(cur_url, title, body)
-        if wall.detected:
-            return PlatformFetchResult(
-                platform="fliggy",
-                quotes=[],
-                disclosures=[f"飞猪旅行：{wall.reason}（请运行 `python scripts/login_platform.py --platform fliggy` 扫码登录淘宝/飞猪）"],
-                takeover_required=True,
-                takeover_status="LOCKED_CAPTCHA" if wall.kind == "CAPTCHA_REQUIRED" else "EXPIRED",
-                takeover_reason=wall.reason,
+        if not skip_flights and orig_clean:
+            xhr, cur_url, title, body = await _playwright_scrape_page(
+                "fliggy",
+                flight_url,
+                xhr_url_keywords=("searchflight", "mtop.trip", "flight", "cheapflight"),
+                timeout_sec=timeout_sec,
             )
-        f_quotes = extract_flights_from_xhr_payloads(
-            xhr,
-            platform="fliggy",
-            origin=origin,
-            destination=destination,
-            depart_date=depart_date,
-            leg="outbound",
-            passenger_count=passenger_count,
-            source_url=flight_url,
-            is_authorized=is_auth,
-        ) or extract_quotes_from_dom_text(
-            body,
-            platform="fliggy",
-            item_type="flight",
-            origin=origin,
-            destination=destination,
-            depart_date=depart_date,
-            return_date=return_date,
-            nights=nights,
-            passenger_count=passenger_count,
-            source_url=flight_url,
-            is_authorized=is_auth,
-            leg="outbound",
-        )
-        quotes.extend(f_quotes)
+            wall = detect_auth_or_captcha_wall(cur_url, title, body)
+            if wall.detected:
+                return PlatformFetchResult(
+                    platform="fliggy",
+                    quotes=[],
+                    disclosures=[f"飞猪旅行：{wall.reason}（请运行 `python scripts/login_platform.py --platform fliggy` 扫码登录淘宝/飞猪）"],
+                    takeover_required=True,
+                    takeover_status="LOCKED_CAPTCHA" if wall.kind == "CAPTCHA_REQUIRED" else "EXPIRED",
+                    takeover_reason=wall.reason,
+                )
+            f_quotes = extract_flights_from_xhr_payloads(
+                xhr,
+                platform="fliggy",
+                origin=origin,
+                destination=destination,
+                depart_date=depart_date,
+                leg="outbound",
+                passenger_count=passenger_count,
+                source_url=flight_url,
+                is_authorized=is_auth,
+            ) or extract_quotes_from_dom_text(
+                body,
+                platform="fliggy",
+                item_type="flight",
+                origin=origin,
+                destination=destination,
+                depart_date=depart_date,
+                return_date=return_date,
+                nights=nights,
+                passenger_count=passenger_count,
+                source_url=flight_url,
+                is_authorized=is_auth,
+                leg="outbound",
+            )
+            quotes.extend(f_quotes)
 
         h_xhr, h_url, h_title, h_body = await _playwright_scrape_page(
             "fliggy",
@@ -1406,20 +1416,26 @@ async def collect_live_multi_platform_quotes(
     prefer_rail_only: bool = False,
     platforms: list[str] | None = None,
     hotel_keyword: str = "亚朵",
+    skip_flights: bool = False,
+    explicit_passenger_count: int | None = -1,
 ) -> tuple[list[dict[str, Any]], list[str], PlatformFetchResult | None]:
     """Concurrently fetch real quotes across 12306, Ctrip, Fliggy, Meituan, and Atour."""
     eff_return = return_date or depart_date
     timeout_sec = float(runtime_config.travel_fetch_timeout_sec or 18.0)
+    lodging_only = skip_flights or not _clean_city(origin)
 
-    target_platforms = (
-        platforms
-        if platforms
-        else (["12306"] if prefer_rail_only else ["12306", "ctrip", "fliggy", "meituan", "atour"])
-    )
+    if platforms:
+        target_platforms = [p for p in platforms if not (lodging_only and p == "12306")]
+    elif lodging_only:
+        target_platforms = ["ctrip", "fliggy", "meituan", "atour"]
+    elif prefer_rail_only:
+        target_platforms = ["12306"]
+    else:
+        target_platforms = ["12306", "ctrip", "fliggy", "meituan", "atour"]
 
     coros = []
     for plat in target_platforms:
-        if plat == "12306":
+        if plat == "12306" and not lodging_only:
             coros.append(
                 fetch_12306_live_quotes(
                     origin=origin,
@@ -1439,6 +1455,7 @@ async def collect_live_multi_platform_quotes(
                     passenger_count=passenger_count,
                     nights=nights,
                     hotel_keyword=hotel_keyword,
+                    skip_flights=lodging_only,
                     timeout_sec=timeout_sec,
                 )
             )
@@ -1452,6 +1469,7 @@ async def collect_live_multi_platform_quotes(
                     passenger_count=passenger_count,
                     nights=nights,
                     hotel_keyword=hotel_keyword,
+                    skip_flights=lodging_only,
                     timeout_sec=timeout_sec,
                 )
             )
@@ -1491,7 +1509,10 @@ async def collect_live_multi_platform_quotes(
         if isinstance(res, Exception):
             all_disclosures.append(f"外部渠道并发探测异常: {str(res)[:120]}")
             continue
-        all_quotes.extend(res.quotes)
+        for q in res.quotes:
+            if explicit_passenger_count is None and isinstance(q.get("specification"), dict):
+                q["specification"].pop("passenger_count", None)
+            all_quotes.append(q)
         all_disclosures.extend(res.disclosures)
         if res.takeover_required and first_takeover is None:
             first_takeover = res

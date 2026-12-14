@@ -230,7 +230,7 @@ export const runaApi = {
     raw_input: string
     source_channel?: string
     sender_id?: string
-    budget_limit_cny?: number
+    budget_limit_cny?: number | null
     fault_injection?: string | null
   }): Promise<TaskSummary> {
     return requestJson<TaskSummary>('/api/v1/tasks', {
@@ -239,7 +239,9 @@ export const runaApi = {
         raw_input: payload.raw_input,
         source_channel: payload.source_channel ?? 'WEB_CONSOLE',
         sender_id: payload.sender_id ?? 'console_owner',
-        budget_limit_cny: payload.budget_limit_cny ?? 4000.0,
+        ...(payload.budget_limit_cny != null
+          ? { budget_limit_cny: payload.budget_limit_cny }
+          : {}),
         fault_injection: payload.fault_injection ?? null,
       }),
     })

@@ -37,14 +37,17 @@ export interface WeComStatus {
 
 
 export interface TaskConstraints {
-  origin?: string
-  destination?: string
+  origin?: string | null
+  destination?: string | null
+  transport_mode?: 'self_drive' | 'hotel_only' | 'rail_only' | 'bundle' | string
   depart_window?: string
   depart_date?: string
-  return_window?: string
-  return_date?: string
-  passenger_count?: number
+  return_window?: string | null
+  return_date?: string | null
+  passenger_count?: number | null
   budget_limit_cny?: number | string | null
+  itinerary_plan?: string | null
+  hotel_requests?: Array<Record<string, unknown>>
   preferences?: string[]
   [key: string]: unknown
 }

@@ -46,14 +46,19 @@ def verify_and_optimize_quotes(
 ) -> ParityOptimizationResult:
     """Independently verify quote data quality and compute global optimal same-spec bundle."""
     constraints = task.constraints_json or {}
-    expected_pax = int(constraints.get("passenger_count", 2))
+    raw_pax = constraints.get("passenger_count")
+    expected_pax = int(raw_pax) if raw_pax is not None else None
 
     verified: list[PriceQuote] = []
     for q in quotes:
         spec = q.specification or {}
         has_valid_price = q.final_price is not None and q.final_price > Decimal("0.00")
         has_provenance = bool(q.source_url and q.evidence_ref and q.observed_at)
-        pax_aligned = int(spec.get("passenger_count", expected_pax)) == expected_pax
+        pax_aligned = (
+            True
+            if expected_pax is None or spec.get("passenger_count") is None
+            else int(spec.get("passenger_count")) == expected_pax
+        )
 
         if has_valid_price and has_provenance and pax_aligned and q.currency == "CNY":
             q.verification_status = "verified"
@@ -88,9 +93,14 @@ def verify_and_optimize_quotes(
         recommended.append(best_ret)
 
     if hotels:
-        best_htl = min(hotels, key=lambda x: x.final_price or Decimal("999999"))
-        best_htl.is_recommended = True
-        recommended.append(best_htl)
+        hotel_groups: dict[str, list[PriceQuote]] = {}
+        for hq in hotels:
+            h_leg = str((hq.specification or {}).get("leg") or "hotel")
+            hotel_groups.setdefault(h_leg, []).append(hq)
+        for leg_quotes in hotel_groups.values():
+            best_htl = min(leg_quotes, key=lambda x: x.final_price or Decimal("999999"))
+            best_htl.is_recommended = True
+            recommended.append(best_htl)
 
     total_cny = sum(
         ((q.final_price or Decimal("0.00")) for q in recommended),
@@ -108,7 +118,15 @@ def verify_and_optimize_quotes(
 
     member_savings = max(Decimal("0.00"), public_total - total_cny).quantize(Decimal("0.01"))
 
-    parts = [f"{q.platform.upper()} {q.title} (¥{q.final_price})" for q in recommended]
+    plat_cn = {
+        "12306": "铁路12306",
+        "ctrip": "携程旅行",
+        "fliggy": "飞猪旅行",
+        "meituan": "美团酒店",
+        "atour": "亚朵官方",
+        "qunar": "去哪儿网",
+    }
+    parts = [f"{plat_cn.get(q.platform.lower(), q.platform)} {q.title} (¥{q.final_price})" for q in recommended]
     summary = " + ".join(parts) + f" = 总计 ¥{total_cny}"
 
     canonical_items = [
@@ -120,16 +138,16 @@ def verify_and_optimize_quotes(
             "final_price": f"{(q.final_price or Decimal('0.00')):.2f}",
             "service_date": (q.specification or {}).get("depart_date")
             or (q.specification or {}).get("check_in_date")
-            or constraints.get("depart_date", "2026-12-18"),
+            or constraints.get("depart_date", "2026-12-31"),
         }
         for q in recommended
     ]
     canonical_booking_params: dict[str, Any] = {
         "task_id": task.id,
-        "origin": constraints.get("origin", "杭州"),
-        "destination": constraints.get("destination", "成都"),
+        "origin": constraints.get("origin"),
+        "destination": constraints.get("destination") or "目的地",
         "passenger_count": expected_pax,
-        "passengers": constraints.get("passengers_redacted", ["张* (成人)", "李* (成人)"]),
+        "passengers": constraints.get("passengers_redacted") or ["本人实名预订人"],
         "currency": "CNY",
         "total_amount_cny": f"{total_cny:.2f}",
         "items": canonical_items,
@@ -160,16 +178,19 @@ def reprice_before_commit(
     drift_active = fault in ("price_drift_on_commit", "price_drift")
 
     drift_delta = Decimal("180.00") if drift_active else Decimal("0.00")
+    raw_pax = constraints.get("passenger_count")
 
     fresh_raw, _ = collect_multi_platform_travel_quotes(
         db,
-        origin=constraints.get("origin", "杭州"),
-        destination=constraints.get("destination", "成都"),
-        depart_date=constraints.get("depart_date", "2026-12-18"),
-        return_date=constraints.get("return_date", "2026-12-20"),
-        passenger_count=int(constraints.get("passenger_count", 2)),
-        nights=int(constraints.get("nights", 2)),
+        origin=constraints.get("origin"),
+        destination=str(constraints.get("destination") or "目的地"),
+        depart_date=str(constraints.get("depart_date") or "2026-12-31"),
+        return_date=constraints.get("return_date"),
+        passenger_count=int(raw_pax) if raw_pax is not None else None,
+        nights=int(constraints.get("nights", 1)),
         prefer_rail_only=bool(constraints.get("prefer_rail_only", False)),
+        transport_mode=str(constraints.get("transport_mode", "bundle")),
+        hotel_requests=constraints.get("hotel_requests"),
         allow_public_degrade=allow_public_degrade,
         price_drift_amount=drift_delta,
     )
@@ -230,15 +251,18 @@ async def reprice_before_commit_async(
         )
 
     constraints = task.constraints_json or {}
+    raw_pax = constraints.get("passenger_count")
     fresh_raw, _ = await collect_multi_platform_travel_quotes_async(
         db,
-        origin=constraints.get("origin", "杭州"),
-        destination=constraints.get("destination", "成都"),
-        depart_date=constraints.get("depart_date", "2026-12-18"),
-        return_date=constraints.get("return_date", "2026-12-20"),
-        passenger_count=int(constraints.get("passenger_count", 2)),
-        nights=int(constraints.get("nights", 2)),
+        origin=constraints.get("origin"),
+        destination=str(constraints.get("destination") or "目的地"),
+        depart_date=str(constraints.get("depart_date") or "2026-12-31"),
+        return_date=constraints.get("return_date"),
+        passenger_count=int(raw_pax) if raw_pax is not None else None,
+        nights=int(constraints.get("nights", 1)),
         prefer_rail_only=bool(constraints.get("prefer_rail_only", False)),
+        transport_mode=str(constraints.get("transport_mode", "bundle")),
+        hotel_requests=constraints.get("hotel_requests"),
         allow_public_degrade=True,
     )
 

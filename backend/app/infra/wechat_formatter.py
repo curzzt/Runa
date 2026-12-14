@@ -143,7 +143,9 @@ def format_compact_wechat_card(
                 lines.append(f"🔗 查看节点与详情：{link}")
             return "\n".join(lines)
 
-        lines = [f"✈️ {route} · 比价最优方案", "━━━━━━━━━━━━━━"]
+        t_mode = str(p.get("transport_mode") or "bundle")
+        lead_icon = "🚗" if t_mode == "self_drive" else ("🏨" if t_mode == "hotel_only" else "✈️")
+        lines = [f"{lead_icon} {route} · 比价最优方案", "━━━━━━━━━━━━━━"]
         price_line = f"💰 合计：{_fmt_cny(total)}"
         tags: list[str] = []
         if saved > 0:

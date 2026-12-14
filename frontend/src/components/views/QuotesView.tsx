@@ -83,8 +83,13 @@ export function QuotesView({
       : toNum(activeTask?.total_estimated_cny)
 
   const constraints = activeTask?.constraints_json ?? {}
-  const budgetCeiling =
-    toNum(activeTask?.budget_limit_cny ?? constraints.budget_limit_cny) ?? 4000
+  const budgetCeiling = toNum(
+    activeTask?.budget_limit_cny ?? constraints.budget_limit_cny,
+  )
+  const isLodgingOnlyMode =
+    constraints.transport_mode === 'self_drive' ||
+    constraints.transport_mode === 'hotel_only' ||
+    (!constraints.origin && Boolean(constraints.destination))
 
   const uncoveredSources = useMemo(() => {
     const fromBundle = quotesBundle.uncovered_sources ?? []
@@ -97,12 +102,14 @@ export function QuotesView({
     const tier = accessTierBadge(q.access_tier)
     const spec = q.specification ?? {}
     const specSummaryParts: string[] = []
+    if (spec.check_in_date) specSummaryParts.push(`入住 ${String(spec.check_in_date)}`)
     if (spec.cabin) specSummaryParts.push(String(spec.cabin))
     if (spec.cabin_or_room) specSummaryParts.push(String(spec.cabin_or_room))
     if (spec.room_type) specSummaryParts.push(String(spec.room_type))
     if (spec.nights) specSummaryParts.push(`${String(spec.nights)}晚`)
     if (spec.baggage_included) specSummaryParts.push(String(spec.baggage_included))
-    if (spec.passenger_count) specSummaryParts.push(`${String(spec.passenger_count)}人同规格`)
+    if (spec.passenger_count != null)
+      specSummaryParts.push(`${String(spec.passenger_count)}人同规格`)
 
     const discountNotes = Array.isArray(q.discount_conditions)
       ? q.discount_conditions.join('；')
@@ -192,7 +199,7 @@ export function QuotesView({
         <div className="view-header-left">
           <h2 className="text-view-title">全网同规格比价核验台</h2>
           <p className="text-meta">
-            独立核验器强制对齐日期、人数、席别/房型、含税结算总价与退改规则；未取得字段诚实显示为等宽 —。
+            独立核验器强制对齐日期、席别/房型、含税结算总价与退改规则；未声明参数绝不臆造，未取得字段诚实显示为等宽 —。
           </p>
         </div>
       </div>
@@ -204,22 +211,32 @@ export function QuotesView({
             <Lock size={13} />
             <span>锁定规格基准</span>
           </span>
-          <span className="constraint-tag">
-            航线/区间{' '}
-            <strong>
-              {String(constraints.origin ?? '杭州')} ↔{' '}
-              {String(constraints.destination ?? '成都')}
-            </strong>
-          </span>
-          <span className="constraint-tag mono-tabular">
-            出行人数 <strong>{String(constraints.passenger_count ?? 2)} 成人</strong>
-          </span>
+          {constraints.origin && constraints.destination ? (
+            <span className="constraint-tag">
+              航线/区间{' '}
+              <strong>
+                {String(constraints.origin)} ↔ {String(constraints.destination)}
+              </strong>
+            </span>
+          ) : constraints.destination ? (
+            <span className="constraint-tag">
+              {constraints.transport_mode === 'self_drive' ? '自驾目的地' : '目的地'}{' '}
+              <strong>{String(constraints.destination)}</strong>
+            </span>
+          ) : null}
+          {constraints.passenger_count != null && (
+            <span className="constraint-tag mono-tabular">
+              出行人数 <strong>{String(constraints.passenger_count)} 成人</strong>
+            </span>
+          )}
           <span className="constraint-tag">
             统一币种 <strong>人民币（含税费结算对齐）</strong>
           </span>
-          <span className="constraint-tag mono-tabular">
-            预算红线 <strong>{formatCny(budgetCeiling)}</strong>
-          </span>
+          {budgetCeiling !== null && (
+            <span className="constraint-tag mono-tabular">
+              预算红线 <strong>{formatCny(budgetCeiling)}</strong>
+            </span>
+          )}
         </div>
 
         <button
@@ -254,7 +271,7 @@ export function QuotesView({
                   税费 / 基建燃油
                 </th>
                 <th scope="col" className="col-num">
-                  双人含税总价
+                  含税到手总价
                 </th>
                 <th scope="col">退改与取消规则</th>
                 <th scope="col">实时采集时间</th>
@@ -273,7 +290,9 @@ export function QuotesView({
               {transportQuotes.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="text-meta">
-                    暂无交通比价证据 — 点击左侧微信「① 杭州→成都周末双人游 · 4000预算比价订票」触发实时采集。
+                    {isLodgingOnlyMode
+                      ? '当前任务为自驾/仅订住宿模式，按需跳过机票与高铁采集（绝不附加多余交通项）。'
+                      : '暂无交通比价证据 — 发送含出发地与目的地的大交通任务后自动拉取实时报价。'}
                   </td>
                 </tr>
               ) : (
@@ -284,13 +303,13 @@ export function QuotesView({
             <tbody id="quote-group-hotel">
               <tr className="table-group-divider">
                 <td colSpan={9}>
-                  核心商圈住宿方案核验区（2 晚同房型级别对齐 · 共 {hotelQuotes.length} 条记录）
+                  分段/商圈住宿方案核验区（同日期同房型级别对齐 · 共 {hotelQuotes.length} 条记录）
                 </td>
               </tr>
               {hotelQuotes.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="text-meta">
-                    暂无住宿比价证据 — 启动双人游任务后自动拉取携程、美团、飞猪同房型含税报价。
+                    暂无住宿比价证据 — 启动含住宿需求任务后自动拉取携程、美团、飞猪同规格含税报价。
                   </td>
                 </tr>
               ) : (
@@ -305,7 +324,7 @@ export function QuotesView({
       <section
         id="quote-uncovered-disclosure"
         className="uncovered-disclosure-bar"
-        aria-label="最优组合预算测算与未覆盖渠道披露"
+        aria-label="最优组合测算与未覆盖渠道披露"
       >
         <div className="bundle-calc-summary">
           <div className="text-meta" style={{ fontWeight: 600 }}>
@@ -314,18 +333,28 @@ export function QuotesView({
           <div className="bundle-math-line mono-tabular">
             {combinedTotal !== null ? (
               <>
-                交通 {formatCny(bestTransportTotal)} + 住宿 {formatCny(bestHotelTotal)} ={' '}
+                {bestTransportTotal !== null && bestHotelTotal !== null ? (
+                  <>
+                    交通 {formatCny(bestTransportTotal)} + 住宿 {formatCny(bestHotelTotal)} ={' '}
+                  </>
+                ) : bestHotelTotal !== null ? (
+                  <>住宿最优组合总计 </>
+                ) : (
+                  <>交通最优组合总计 </>
+                )}
                 <span className="ink-jade" style={{ fontWeight: 700 }}>
                   {formatCny(combinedTotal)}
                 </span>{' '}
-                {combinedTotal <= budgetCeiling
-                  ? `<= 预算上限 ${formatCny(budgetCeiling)}（节省 ${formatCny(
-                      budgetCeiling - combinedTotal,
-                    )}）`
-                  : `> 预算上限 ${formatCny(budgetCeiling)}`}
+                {budgetCeiling !== null
+                  ? combinedTotal <= budgetCeiling
+                    ? `<= 预算上限 ${formatCny(budgetCeiling)}（节省 ${formatCny(
+                        budgetCeiling - combinedTotal,
+                      )}）`
+                    : `> 预算上限 ${formatCny(budgetCeiling)}`
+                  : '（已锁定全渠道同规格最低到手价）'}
               </>
             ) : (
-              <span>等待采集完成后自动测算交通 + 住宿含税总额</span>
+              <span>等待采集完成后自动测算最优含税总额</span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>

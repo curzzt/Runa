@@ -209,8 +209,9 @@ export function WeChatCompanionPane({
             action_type: String(cardJson.action_type ?? 'SUBMIT_BOOKING'),
             status: String(cardJson.status ?? 'PENDING'),
             summary_text: msg.content,
-            amount_cny: (cardJson.amount_cny as number | string) ?? 3460,
-            budget_limit_cny: (cardJson.budget_limit_cny as number | string) ?? 4000,
+            amount_cny: (cardJson.amount_cny as number | string) ?? 0,
+            budget_limit_cny:
+              (cardJson.budget_limit_cny as number | string | null | undefined) ?? null,
             params_hash: String(cardJson.params_hash ?? ''),
             approval_nonce: String(cardJson.approval_nonce ?? ''),
             expires_at: String(cardJson.expires_at ?? ''),
@@ -584,6 +585,25 @@ export function WeChatCompanionPane({
               task && 'steps' in task ? (task as TaskDetail) : selectedTaskDetail?.id === task?.id ? selectedTaskDetail : null
             const constraints = task?.constraints_json ?? {}
             const steps = detail?.steps?.slice(0, 5) ?? []
+            const effectiveBudget = task?.budget_limit_cny ?? constraints.budget_limit_cny
+            const constraintParts: string[] = []
+            if (constraints.origin && constraints.destination) {
+              constraintParts.push(`${String(constraints.origin)} → ${String(constraints.destination)}`)
+            } else if (constraints.destination) {
+              constraintParts.push(
+                constraints.transport_mode === 'self_drive'
+                  ? `自驾前往 ${String(constraints.destination)}`
+                  : `目的地：${String(constraints.destination)}`,
+              )
+            } else if (constraints.origin) {
+              constraintParts.push(`出发地：${String(constraints.origin)}`)
+            }
+            if (constraints.passenger_count != null) {
+              constraintParts.push(`${String(constraints.passenger_count)}成人`)
+            }
+            if (effectiveBudget != null) {
+              constraintParts.push(`预算上限 ${formatCny(effectiveBudget)}`)
+            }
 
             return (
               <div key={block.key} className="wx-msg-row">
@@ -604,21 +624,9 @@ export function WeChatCompanionPane({
                       {purifyDisplayText(task?.title) || '多步骤目标拆解与跨站核价执行'}
                     </div>
 
-                    {(constraints.origin || constraints.destination || task?.budget_limit_cny != null) ? (
-                      <div className="wx-card-constraints">
-                        <span>
-                          {constraints.origin ?? '杭州'} → {constraints.destination ?? '成都'}
-                        </span>
-                        {constraints.passenger_count && (
-                          <span> | {String(constraints.passenger_count)}成人</span>
-                        )}
-                        {(task?.budget_limit_cny ?? constraints.budget_limit_cny) != null && (
-                          <span className="mono-tabular">
-                            {' '}
-                            | 预算上限{' '}
-                            {formatCny(task?.budget_limit_cny ?? constraints.budget_limit_cny)}
-                          </span>
-                        )}
+                    {constraintParts.length > 0 ? (
+                      <div className="wx-card-constraints mono-tabular">
+                        {constraintParts.join(' | ')}
                       </div>
                     ) : (
                       <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
@@ -674,6 +682,7 @@ export function WeChatCompanionPane({
 
           if (block.kind === 'quote') {
             const task = block.taskId ? tasksMap.get(block.taskId) : selectedTaskDetail
+            const cardPayload = (block.msg?.structured_card_json ?? {}) as Record<string, unknown>
             const taskQuotes =
               (selectedTaskDetail &&
               (!block.taskId || selectedTaskDetail.id === block.taskId) &&
@@ -686,16 +695,36 @@ export function WeChatCompanionPane({
               (a, b) => (toNum(a.final_price) ?? 999999) - (toNum(b.final_price) ?? 999999),
             )
             const recQuotes = taskQuotes.filter((q) => q.is_recommended)
+            const displayQuotes = recQuotes.length > 0 ? recQuotes : sortedQuotes
             const recSum =
               recQuotes.length > 0
                 ? recQuotes.reduce((acc, q) => acc + (toNum(q.final_price) ?? 0), 0)
                 : toNum(task?.total_estimated_cny) ??
                   toNum(sortedQuotes[0]?.final_price) ??
                   null
-            const budgetNum = toNum(task?.budget_limit_cny) ?? 4000
-            const savedNum = recSum !== null ? Math.max(0, budgetNum - recSum) : null
+            const budgetNum = toNum(
+              (task?.budget_limit_cny ??
+                task?.constraints_json?.budget_limit_cny ??
+                cardPayload.budget_limit_cny) as number | string | null | undefined,
+            )
+            const savedNum =
+              budgetNum !== null && recSum !== null
+                ? Math.max(0, budgetNum - recSum)
+                : null
+            const memberSavingsNum = toNum(
+              (task?.result_summary_json?.member_savings_cny ??
+                cardPayload.member_savings_cny) as number | string | null | undefined,
+            )
+            const itineraryPlan =
+              (typeof task?.result_summary_json?.itinerary_plan === 'string' &&
+                task.result_summary_json.itinerary_plan.trim()) ||
+              (typeof task?.constraints_json?.itinerary_plan === 'string' &&
+                task.constraints_json.itinerary_plan.trim()) ||
+              (typeof cardPayload.itinerary_plan === 'string' &&
+                cardPayload.itinerary_plan.trim()) ||
+              null
             const uncoveredCount =
-              task?.result_summary_json?.uncovered_sources?.length ?? 2
+              task?.result_summary_json?.uncovered_sources?.length ?? 1
             const latestObserved = sortedQuotes[0]?.observed_at
 
             return (
@@ -711,20 +740,41 @@ export function WeChatCompanionPane({
                       <StatusBadge status="VERIFIED" />
                     </div>
 
+                    {itineraryPlan && (
+                      <div
+                        className="text-body"
+                        style={{
+                          whiteSpace: 'pre-line',
+                          fontSize: '12.5px',
+                          lineHeight: 1.55,
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          background: 'var(--bg-subtle, rgba(15, 23, 42, 0.035))',
+                          marginBottom: '6px',
+                        }}
+                      >
+                        {purifyDisplayText(itineraryPlan)}
+                      </div>
+                    )}
+
                     <div className="wx-quote-price-hero">
                       <span className="wx-quote-total mono-tabular">
                         {formatCny(recSum)}
                       </span>
-                      {savedNum !== null && (
+                      {savedNum !== null ? (
                         <span className="wx-quote-saving mono-tabular">
                           较预算节省 {formatCny(savedNum)}
                         </span>
-                      )}
+                      ) : memberSavingsNum !== null && memberSavingsNum > 0 ? (
+                        <span className="wx-quote-saving mono-tabular">
+                          会员专享节省 {formatCny(memberSavingsNum)}
+                        </span>
+                      ) : null}
                     </div>
 
-                    {sortedQuotes.length > 0 ? (
+                    {displayQuotes.length > 0 ? (
                       <div className="wx-quote-mini-rows">
-                        {sortedQuotes.slice(0, 4).map((q) => (
+                        {displayQuotes.slice(0, 4).map((q) => (
                           <div key={q.id} className="wx-quote-mini-row">
                             <span className="truncate">
                               {platformDisplayName(q.platform)} · {purifyDisplayText(q.title)}
@@ -764,10 +814,11 @@ export function WeChatCompanionPane({
             const apr = block.approval
             const countdown = computeCountdown(apr.expires_at, nowMs)
             const amountNum = toNum(apr.amount_cny) ?? 0
-            const budgetNum = toNum(apr.budget_limit_cny) ?? 4000
+            const budgetNum = toNum(apr.budget_limit_cny)
+            const hasBudget = budgetNum !== null && budgetNum > 0
             const ratioPct =
-              budgetNum > 0 ? Math.min(100, (amountNum / budgetNum) * 100) : 0
-            const isOverBudget = budgetNum > 0 && amountNum > budgetNum
+              hasBudget ? Math.min(100, (amountNum / budgetNum) * 100) : 0
+            const isOverBudget = hasBudget && amountNum > budgetNum
             const isPending = apr.status === 'PENDING' && !countdown.isExpired
             const isBusy = busyActionId === apr.id
 
@@ -807,21 +858,29 @@ export function WeChatCompanionPane({
                       <span className="wx-approval-amount mono-tabular">
                         {formatCny(apr.amount_cny)}
                       </span>
-                      <span className="text-meta mono-tabular">
-                        占 {formatCny(budgetNum)} 预算{' '}
-                        {budgetNum > 0 ? ((amountNum / budgetNum) * 100).toFixed(1) : '0.0'}% ·{' '}
-                        {isOverBudget ? '超预算需特批' : '合规'}
-                      </span>
+                      {hasBudget ? (
+                        <span className="text-meta mono-tabular">
+                          占 {formatCny(budgetNum)} 预算{' '}
+                          {((amountNum / budgetNum) * 100).toFixed(1)}% ·{' '}
+                          {isOverBudget ? '超预算需特批' : '合规'}
+                        </span>
+                      ) : (
+                        <span className="text-meta mono-tabular">
+                          仅锁定待付订单 · 零自动扣款
+                        </span>
+                      )}
                     </div>
 
-                    <div className="wx-budget-bar-wrap">
-                      <div className="wx-budget-track">
-                        <div
-                          className={`wx-budget-fill ${isOverBudget ? 'is-over' : ''}`}
-                          style={{ width: `${ratioPct}%` }}
-                        />
+                    {hasBudget && (
+                      <div className="wx-budget-bar-wrap">
+                        <div className="wx-budget-track">
+                          <div
+                            className={`wx-budget-fill ${isOverBudget ? 'is-over' : ''}`}
+                            style={{ width: `${ratioPct}%` }}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="wx-crypto-evidence">
                       <div className="wx-crypto-row">

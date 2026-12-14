@@ -525,13 +525,13 @@ async def verify_and_decide_approval(
         db.flush()
         return None
 
-    # Step 4: Hard Budget Limit Check
-    effective_budget = (
-        approval.budget_limit_cny
-        if approval.budget_limit_cny is not None
-        else runtime_config.default_budget_limit_cny
-    )
-    if approval.amount_cny > effective_budget and not allow_budget_override:
+    # Step 4: Hard Budget Limit Check (enforced strictly ONLY when user/task specified a budget ceiling)
+    if (
+        approval.budget_limit_cny is not None
+        and approval.amount_cny > approval.budget_limit_cny
+        and not allow_budget_override
+    ):
+        effective_budget = approval.budget_limit_cny
         await redis_store.delete(nonce_lock_key)
         record_audit_log(
             db,

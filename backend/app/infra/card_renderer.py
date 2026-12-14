@@ -137,7 +137,8 @@ body {
 }
 .note {
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
+  white-space: pre-line;
   color: #4B5563;
   background: #F6F2EA;
   border-radius: 10px;
@@ -208,6 +209,10 @@ def build_card_html(
             if bgt:
                 sub_parts.append(f"预算上限 {_fmt_money(bgt)}")
             hero_sub = " · ".join(sub_parts)
+
+            itinerary = str(p.get("itinerary_plan") or "").strip()
+            if itinerary:
+                notes.append(f"🗺️ 行程规划：\n{itinerary}")
 
             rec_ids = {i.get("id") for i in (p.get("recommended_items") or []) if isinstance(i, dict)}
             items = list(p.get("recommended_items") or p.get("items") or [])

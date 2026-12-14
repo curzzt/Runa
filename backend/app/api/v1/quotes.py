@@ -59,14 +59,19 @@ async def list_quotes(
         leg = spec.get("leg") or sq["item_type"]
         orig = spec.get("origin", "")
         dest = spec.get("destination", "")
-        pax = spec.get("passenger_count", 2)
+        pax = spec.get("passenger_count")
+        pax_suffix = f" | {pax}成人" if pax is not None else ""
         c_hash = spec.get("canonical_spec_hash") or f"{sq['item_type']}:{leg}:{orig}:{dest}"
 
         if sq["item_type"] == "hotel":
-            label = f"{spec.get('standard_hotel_name', sq['title'])} | {spec.get('nights', 2)}晚含双早 | {pax}成人"
+            checkin = spec.get("check_in_date")
+            checkin_prefix = f"[{checkin}] " if checkin else ""
+            meal_lbl = spec.get("meal") or "标准房态"
+            label = f"{checkin_prefix}{spec.get('standard_hotel_name', sq['title'])} | {spec.get('nights', 1)}晚·{meal_lbl}{pax_suffix}"
         else:
             leg_cn = "去程" if leg == "outbound" else ("返程" if leg == "return" else "单程")
-            label = f"{leg_cn} {orig}->{dest} | {sq['item_type'].upper()} | {pax}成人同规格"
+            type_cn = "航班" if sq["item_type"] == "flight" else ("高铁" if sq["item_type"] == "train" else "交通")
+            label = f"{leg_cn} {orig}->{dest} | {type_cn}{pax_suffix}同规格"
 
         grouped[c_hash].append(sq)
         group_meta[c_hash] = (label, sq["item_type"])
