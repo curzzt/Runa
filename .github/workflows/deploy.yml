@@ -151,9 +151,10 @@ jobs:
             exit 1
           fi
 
-          curl -fsSI http://127.0.0.1:18080/runa/ | head -n 5
-          curl -fsSI http://127.0.0.1:18080/runa/favicon.svg | head -n 5
-          curl -fsSI http://127.0.0.1:18080/runa/icons/icon-squircle-192.png | head -n 5
+          for path in /runa/ /runa/favicon.svg /runa/icons/icon-squircle-192.png; do
+            code=$(curl -fsS -o /dev/null -w "%{http_code}" "http://127.0.0.1:18080${path}")
+            echo "GET ${path} -> HTTP ${code}"
+          done
 
           docker image prune -f >/dev/null 2>&1 || true
           echo "Deployment succeeded for commit ${DEPLOY_SHA:0:7}!"
