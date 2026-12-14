@@ -55,6 +55,7 @@ async def login_one(platform: str) -> None:
             await asyncio.to_thread(
                 input, f"[{platform.upper()}] 完成登录后按 Enter 键保存会话并关闭浏览器... "
             )
+            (profile_dir / ".runa_authorized").write_text("authorized\n", encoding="utf-8")
             print(f"✅ [{platform.upper()}] 隔离浏览器会话已保存到 {profile_dir}")
         finally:
             await context.close()

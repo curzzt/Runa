@@ -910,10 +910,44 @@ async def _playwright_scrape_page(
     xhr_url_keywords: tuple[str, ...],
     timeout_sec: float,
 ) -> tuple[list[dict[str, Any]], str, str, str]:
-    """Navigate a real URL inside platform's isolated Playwright profile, capturing XHR JSON + DOM text."""
-    captured_json: list[dict[str, Any]] = []
+    """Navigate a real URL inside platform's isolated Playwright profile, capturing XHR JSON + DOM text.
 
-    async with open_platform_page(platform, timeout_ms=int(timeout_sec * 1000)) as page:
+    When no authorized Playwright profile exists on disk yet, uses a fast lightweight HTTP probe first
+    so 1C2G cloud hosts never spawn 4 cold headless Chromium processes for unauthenticated sessions.
+    """
+    if not profile_exists_on_disk(platform):
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=min(5.0, max(2.5, timeout_sec)),
+            headers={
+                **_BROWSER_HEADERS,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        ) as client:
+            resp = await client.get(url)
+            raw_html = resp.text or ""
+            m_title = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw_html)
+            title_txt = re.sub(r"\s+", " ", m_title.group(1)).strip() if m_title else ""
+            clean_body = re.sub(r"(?is)<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", raw_html)
+            clean_body = re.sub(r"(?s)<[^>]+>", "\n", clean_body)
+            clean_body = re.sub(r"[ \t]+", " ", clean_body).strip()
+            return [], str(resp.url), title_txt, clean_body
+
+    captured_json: list[dict[str, Any]] = []
+    eff_ms = max(3500, min(7000, int(timeout_sec * 1000)))
+
+    async with open_platform_page(platform, timeout_ms=eff_ms) as page:
+
+        async def _block_heavy_assets(route: Any) -> None:
+            try:
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            except Exception:
+                pass
+
+        await page.route("**/*", _block_heavy_assets)
 
         async def _on_response(response: Any) -> None:
             try:
@@ -930,11 +964,11 @@ async def _playwright_scrape_page(
                 pass
 
         page.on("response", lambda resp: asyncio.create_task(_on_response(resp)))
-        await page.goto(url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+        await page.goto(url, wait_until="domcontentloaded", timeout=eff_ms)
         try:
-            await page.wait_for_load_state("networkidle", timeout=min(6500, int(timeout_sec * 500)))
+            await page.wait_for_load_state("networkidle", timeout=min(2200, eff_ms // 2))
         except Exception:
-            await page.wait_for_timeout(2500)
+            await page.wait_for_timeout(1000)
 
         final_url = page.url
         title = await page.title()

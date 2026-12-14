@@ -67,6 +67,19 @@ _CAPTCHA_OR_LOGIN_TEXT_SIGNALS = (
 )
 
 _PLATFORM_LOCKS: dict[str, asyncio.Lock] = {p: asyncio.Lock() for p in SUPPORTED_PLATFORMS}
+GLOBAL_CHROMIUM_SEMAPHORE = asyncio.Semaphore(1)
+LOW_MEMORY_CHROMIUM_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--mute-audio",
+    "--no-first-run",
+    "--js-flags=--max-old-space-size=192",
+]
 
 
 @dataclass
@@ -86,8 +99,7 @@ def profile_exists_on_disk(platform: str) -> bool:
     p = get_profile_dir(platform)
     if not p.is_dir():
         return False
-    # Chromium persistent profile creates Default/ or Local State
-    return (p / "Default").exists() or (p / "Local State").exists() or any(p.iterdir())
+    return (p / ".runa_authorized").is_file()
 
 
 def playwright_availability() -> dict[str, Any]:
@@ -151,16 +163,16 @@ async def open_platform_page(
     platform: str,
     *,
     headless: bool | None = None,
-    timeout_ms: int = 18000,
+    timeout_ms: int = 8000,
 ) -> AsyncIterator[Any]:
-    """Open an isolated persistent Playwright Chromium page for a single platform."""
+    """Open an isolated persistent Playwright Chromium page serialized safely for 1C2G hosts."""
     plat = platform.strip().lower()
     lock = _PLATFORM_LOCKS.setdefault(plat, asyncio.Lock())
     profile_dir = get_profile_dir(plat)
     profile_dir.mkdir(parents=True, exist_ok=True)
     use_headless = runtime_config.playwright_headless if headless is None else headless
 
-    async with lock:
+    async with GLOBAL_CHROMIUM_SEMAPHORE, lock:
         from playwright.async_api import async_playwright
 
         async with async_playwright() as pw:
@@ -169,16 +181,13 @@ async def open_platform_page(
                 headless=use_headless,
                 locale="zh-CN",
                 timezone_id="Asia/Shanghai",
-                viewport={"width": 1366, "height": 900},
+                viewport={"width": 1280, "height": 800},
                 user_agent=(
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                ],
+                args=LOW_MEMORY_CHROMIUM_ARGS,
             )
             try:
                 page = context.pages[0] if context.pages else await context.new_page()

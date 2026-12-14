@@ -382,13 +382,18 @@ async def render_card_png(
     )
 
     try:
-        async with _RENDER_LOCK:
+        from app.executors.browser_pool import (
+            GLOBAL_CHROMIUM_SEMAPHORE,
+            LOW_MEMORY_CHROMIUM_ARGS,
+        )
+
+        async with GLOBAL_CHROMIUM_SEMAPHORE, _RENDER_LOCK:
             from playwright.async_api import async_playwright
 
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=True,
-                    args=["--no-sandbox", "--disable-gpu"],
+                    args=LOW_MEMORY_CHROMIUM_ARGS,
                 )
                 try:
                     page = await browser.new_page(

@@ -122,6 +122,9 @@ jobs:
             --name runa-backend \
             --restart unless-stopped \
             --network host \
+            --memory=420m \
+            --memory-swap=512m \
+            --shm-size=128m \
             --env-file "${DEPLOY_PATH}/backend.env" \
             -v "${DEPLOY_PATH}/browser-profiles:/root/.runa/profiles" \
             runa-backend:latest
@@ -146,7 +149,11 @@ jobs:
                 --name runa-backend \
                 --restart unless-stopped \
                 --network host \
+                --memory=420m \
+                --memory-swap=512m \
+                --shm-size=128m \
                 --env-file "${DEPLOY_PATH}/backend.env" \
+                -v "${DEPLOY_PATH}/browser-profiles:/root/.runa/profiles" \
                 runa-backend:latest
               echo "Rollback container started."
             fi
