@@ -16,6 +16,12 @@ import type {
   WsEventEnvelope,
 } from '../../types/runa'
 import { formatCny, formatIsoTime, shortHash } from '../../utils/format'
+import {
+  formatAuditPayloadChinese,
+  purifyDisplayText,
+  translateEnum,
+  translateToolName,
+} from '../../utils/i18n'
 import { HashChip, StatusBadge } from '../common/StatusBadge'
 
 interface TasksViewProps {
@@ -34,13 +40,13 @@ interface TasksViewProps {
   onCreateDrillTask: (fault: 'timeout_on_submit' | 'price_drift_on_commit') => Promise<void>
 }
 
-const PRIMARY_RAIL_STATES: Array<{ code: TaskStatus; label: string }> = [
-  { code: 'CREATED', label: '指令受理' },
-  { code: 'PLANNING', label: '约束与DAG规划' },
-  { code: 'EXECUTING', label: '分级路由执行' },
-  { code: 'WAITING_APPROVAL', label: 'Sentinel审批门禁' },
-  { code: 'VERIFYING', label: '独立Verifier核验' },
-  { code: 'SUCCEEDED', label: '外部核实完结' },
+const PRIMARY_RAIL_STATES: Array<{ code: TaskStatus; stepTitle: string; label: string }> = [
+  { code: 'CREATED', stepTitle: '第 1 阶段', label: '指令已受理' },
+  { code: 'PLANNING', stepTitle: '第 2 阶段', label: '约束拆解与规划' },
+  { code: 'EXECUTING', stepTitle: '第 3 阶段', label: '分级路由执行' },
+  { code: 'WAITING_APPROVAL', stepTitle: '第 4 阶段', label: '待本人审批门禁' },
+  { code: 'VERIFYING', stepTitle: '第 5 阶段', label: '独立结果核验' },
+  { code: 'SUCCEEDED', stepTitle: '第 6 阶段', label: '外部核实已完成' },
 ]
 
 function getRailStepClass(
@@ -129,19 +135,13 @@ export function TasksView({
           : et.includes('QUOTE') || et.includes('STEP') || et.includes('ORDER')
             ? 'evidence'
             : 'state'
-      const msgText =
-        typeof evt.payload?.message === 'string'
-          ? evt.payload.message
-          : typeof evt.payload?.summary === 'string'
-            ? evt.payload.summary
-            : JSON.stringify(evt.payload ?? {})
       items.push({
         id: evt.event_id ?? `${et}-${evt.timestamp ?? idx}`,
         timestamp: evt.timestamp ?? '',
         category: cat,
         badge: et,
-        title: `实时事件 · ${et}`,
-        detail: msgText,
+        title: `实时事件 · ${translateEnum(et)}`,
+        detail: formatAuditPayloadChinese(evt.payload),
         hash: evt.trace_id ?? null,
       })
     }
@@ -162,15 +162,16 @@ export function TasksView({
           : et.includes('ORDER') || et.includes('QUOTE') || et.includes('VERIFY')
             ? 'evidence'
             : 'state'
+      const payloadSummary = formatAuditPayloadChinese(log.redacted_payload_json)
       items.push({
         id: log.id,
         timestamp: log.created_at,
         category: cat,
         badge: log.decision || log.event_type,
-        title: `${log.actor} · ${log.event_type}`,
+        title: `${translateEnum(log.actor)} · ${translateEnum(log.event_type)}`,
         detail: log.target_resource
-          ? `${log.target_resource} — ${JSON.stringify(log.redacted_payload_json ?? {})}`
-          : JSON.stringify(log.redacted_payload_json ?? {}),
+          ? `作用对象：${purifyDisplayText(log.target_resource)} — ${payloadSummary}`
+          : payloadSummary,
         hash: log.evidence_hash ?? log.trace_id ?? null,
       })
     }
@@ -203,7 +204,7 @@ export function TasksView({
               )}
               {tasks.map((t) => (
                 <option key={t.id} value={t.id}>
-                  [{t.status}] {t.title} ({shortHash(t.id, 10, 4)})
+                  【{translateEnum(t.status)}】{purifyDisplayText(t.title)} ({shortHash(t.id, 10, 4)})
                 </option>
               ))}
             </select>
@@ -213,7 +214,7 @@ export function TasksView({
           {activeTask && (
             <div className="constraints-strip">
               <span className="text-meta">
-                原始目标：{activeTask.raw_input}
+                原始目标：{purifyDisplayText(activeTask.raw_input)}
               </span>
               {constraints.origin && (
                 <span className="constraint-tag">
@@ -244,8 +245,8 @@ export function TasksView({
                 </span>
               )}
               {activeTask.fault_injection && (
-                <span className="constraint-tag mono-tabular ink-amber">
-                  故障注入 <strong>{activeTask.fault_injection}</strong>
+                <span className="constraint-tag ink-amber">
+                  演练场景 <strong>{translateEnum(activeTask.fault_injection)}</strong>
                 </span>
               )}
             </div>
@@ -259,7 +260,7 @@ export function TasksView({
             className="btn btn-secondary"
             disabled={busyActionId === 'drill-timeout'}
             onClick={() => void onCreateDrillTask('timeout_on_submit')}
-            title="创建携带 fault_injection=timeout_on_submit 的任务以验证 UNKNOWN_OUTCOME 先查后试防重单闭环"
+            title="创建模拟下单网络超时的演练任务，验证先查后试零重单对账闭环"
           >
             <AlertOctagon size={14} />
             <span>
@@ -289,8 +290,8 @@ export function TasksView({
             disabled={!canCrystallize || !taskDetail || busyActionId === 'crystallize'}
             title={
               canCrystallize
-                ? '将当前经独立 Verifier 核验成功的 DAG 沉淀为可复用版本化 Skill'
-                : '需经独立 Verifier 核验成功 (SUCCEEDED) 后方可沉淀为 Skill'
+                ? '将当前经独立核验成功的执行流程沉淀为可复用版本化技能'
+                : '需经独立核验完成后方可沉淀为可复用技能'
             }
             onClick={() => {
               if (taskDetail && canCrystallize) {
@@ -301,10 +302,10 @@ export function TasksView({
             <Sparkles size={14} />
             <span>
               {busyActionId === 'crystallize'
-                ? '正在提炼 Skill...'
+                ? '正在提炼技能...'
                 : activeTask?.skill_id
-                  ? '已沉淀 Skill（点击更新版本）'
-                  : '沉淀为可复用 Skill'}
+                  ? '已沉淀技能（点击升级版本）'
+                  : '沉淀为可复用技能'}
             </span>
           </button>
         </div>
@@ -316,16 +317,16 @@ export function TasksView({
         className={`paper-surface state-rail-container ${
           flashKey === activeTask?.id ? 'sync-flash' : ''
         }`}
-        aria-label="12态任务状态机进度轨"
+        aria-label="任务全生命周期状态机进度轨"
       >
         <div className="state-rail-primary">
-          {PRIMARY_RAIL_STATES.map((st, idx) => (
+          {PRIMARY_RAIL_STATES.map((st) => (
             <div
               key={st.code}
               className={`state-node ${getRailStepClass(st.code, activeTask?.status)}`}
             >
               <span className="state-node-code mono-tabular">
-                0{idx + 1} · {st.code}
+                {st.stepTitle}
               </span>
               <span className="state-node-label">{st.label}</span>
             </div>
@@ -335,27 +336,27 @@ export function TasksView({
         <div className="state-rail-branches">
           <div className="branch-pills">
             <span className="text-meta" style={{ fontWeight: 600 }}>
-              异常与人工协同旁路分支：
+              异常保护与人工协同旁路：
             </span>
             <span
-              className={`branch-pill mono-tabular ${
+              className={`branch-pill ${
                 activeTask?.status === 'WAITING_HUMAN' ? 'is-active-amber' : ''
               }`}
             >
-              WAITING_HUMAN (登录失效/本人确认接管)
+              待人工接管（登录失效 / 本人确认）
             </span>
             <span
-              className={`branch-pill mono-tabular ${
+              className={`branch-pill ${
                 activeTask?.status === 'UNKNOWN_OUTCOME' ||
                 activeTask?.status === 'RECONCILING'
                   ? 'is-active-cobalt'
                   : ''
               }`}
             >
-              UNKNOWN_OUTCOME → RECONCILING (超时先查后试防重单)
+              超时待对账 → 幂等对账中（先查后试防重单）
             </span>
             <span
-              className={`branch-pill mono-tabular ${
+              className={`branch-pill ${
                 activeTask?.status === 'FAILED' ||
                 activeTask?.status === 'PARTIAL' ||
                 activeTask?.status === 'CANCELLED'
@@ -363,13 +364,13 @@ export function TasksView({
                   : ''
               }`}
             >
-              PARTIAL / FAILED / CANCELLED
+              部分完成 / 执行失败 / 已取消
             </span>
           </div>
 
           {activeTask?.version != null && (
             <span className="text-meta mono-tabular">
-              乐观锁版本 v{activeTask.version} · 更新于{' '}
+              并发乐观锁第 {activeTask.version} 版 · 更新于{' '}
               {formatIsoTime(activeTask.updated_at ?? activeTask.created_at)}
             </span>
           )}
@@ -380,10 +381,10 @@ export function TasksView({
           <div className="reconcile-callout">
             <div>
               <div className="text-card-title ink-cobalt">
-                检测到外部写操作网络响应未知（UNKNOWN_OUTCOME）—— 严禁盲目直接重试！
+                检测到外部写操作网络响应超时（当前状态：超时待对账）—— 严禁盲目直接重发！
               </div>
               <div className="text-meta">
-                必须执行「先查后试（Query-Before-Retry）」协议核查远端平台订单账本，确认幂等键关联订单是否已落库，确保零重复扣款与零重单副作用。
+                必须执行「先查后试」幂等对账协议核查上游平台订单账本，确认幂等键关联订单是否已落库，确保零重复扣款与零重单副作用。
               </div>
             </div>
             <button
@@ -396,7 +397,7 @@ export function TasksView({
               <RefreshCw size={14} />
               <span>
                 {busyActionId === `reconcile-${activeTask.id}`
-                  ? '正在查询远端账本对账...'
+                  ? '正在核查上游账本...'
                   : '执行幂等先查后试对账'}
               </span>
             </button>
@@ -410,8 +411,8 @@ export function TasksView({
               <div className="text-card-title ink-jade" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <CheckCircle2 size={14} />
                 <span>
-                  幂等对账闭环完成：{lastReconcileResult.previous_status} →{' '}
-                  {lastReconcileResult.reconciled_status}（重复副作用次数:{' '}
+                  幂等对账闭环完成：{translateEnum(lastReconcileResult.previous_status)} →{' '}
+                  {translateEnum(lastReconcileResult.reconciled_status)}（重复副作用次数:{' '}
                   <span className="mono-tabular">
                     {lastReconcileResult.duplicate_side_effects}
                   </span>
@@ -419,7 +420,7 @@ export function TasksView({
                 </span>
               </div>
               <div className="text-meta" style={{ marginTop: 4 }}>
-                {lastReconcileResult.summary}
+                {purifyDisplayText(lastReconcileResult.summary)}
               </div>
             </div>
           )}
@@ -427,7 +428,7 @@ export function TasksView({
         {orders.length > 0 && (
           <div className="subtle-block">
             <div className="text-meta" style={{ fontWeight: 600, marginBottom: 6 }}>
-              外部真实订单账本与幂等键屏障（external_orders）：
+              外部真实订单账本与幂等键核验凭证：
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
               {orders.map((ord) => (
@@ -441,7 +442,7 @@ export function TasksView({
                   }}
                 >
                   <StatusBadge status={ord.status} />
-                  <span style={{ fontWeight: 600 }}>{ord.item_summary}</span>
+                  <span style={{ fontWeight: 600 }}>{purifyDisplayText(ord.item_summary)}</span>
                   <span className="mono-tabular ink-jade" style={{ fontWeight: 700 }}>
                     {ord.external_order_no || '待对账回填'}
                   </span>
@@ -454,23 +455,23 @@ export function TasksView({
         )}
       </section>
 
-      {/* 双栏主体：DAG 步骤级执行与证据哈希链 + 实时事件与审计流 */}
+      {/* 双栏主体：步骤级执行与证据哈希链 + 实时事件与审计流 */}
       <div className="tasks-split-grid">
-        <section className="paper-surface" aria-label="DAG步骤耗时与证据哈希列表">
+        <section className="paper-surface" aria-label="步骤级执行耗时与证据哈希列表">
           <div className="paper-surface-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <GitBranch size={15} />
-              <h3 className="text-section-title">DAG 步骤级执行与证据哈希链</h3>
+              <h3 className="text-section-title">步骤级确定性执行与证据哈希链</h3>
             </div>
             <span className="text-meta mono-tabular">
-              共 {steps.length} 个确定性节点
+              共 {steps.length} 个执行节点
             </span>
           </div>
 
           <div id="dag-steps-list">
             {steps.length === 0 ? (
               <div className="paper-surface-body text-meta">
-                当前未选中任务或任务正在初始化 DAG 步骤。可点击左侧微信「① 杭州→成都周末双人游」芯片观察完整跨站规划与核验轨迹。
+                当前未选中任务或任务正在初始化规划步骤。可点击左侧微信「① 杭州→成都周末双人游」芯片观察完整跨站规划与核验轨迹。
               </div>
             ) : (
               steps.map((step) => {
@@ -482,27 +483,29 @@ export function TasksView({
                   (typeof ev.evidence_ref === 'string' && ev.evidence_ref) ||
                   step.idempotency_key ||
                   null
-                const summaryLine =
+                const rawSummary =
                   (typeof out.summary === 'string' && out.summary) ||
                   (typeof out.message === 'string' && out.message) ||
                   (typeof ev.verifier_verdict === 'string' &&
-                    `核验裁决: ${ev.verifier_verdict}`) ||
+                    `核验结论：${translateEnum(ev.verifier_verdict)}`) ||
                   step.error_detail ||
-                  `调用工具 ${step.tool_name} (${step.risk_level})`
+                  `执行组件：${translateToolName(step.tool_name)}（${translateEnum(step.risk_level)}）`
 
                 return (
                   <div key={step.id} className="dag-step-row">
                     <div className="dag-step-top">
                       <div className="dag-step-title-cluster">
                         <span className="dag-step-index">{step.step_index}</span>
-                        <span className="text-card-title">{step.name}</span>
-                        <span className="tier-tag mono-tabular">{step.stage}</span>
+                        <span className="text-card-title">{purifyDisplayText(step.name)}</span>
+                        <span className="tier-tag">{translateEnum(step.stage)}</span>
                         <span
-                          className={`tier-tag mono-tabular ${
-                            step.executor_tier.includes('TIER3') ? 'tier-tag--auth' : ''
+                          className={`tier-tag ${
+                            step.executor_tier.includes('TIER3') || step.executor_tier.includes('AUTH')
+                              ? 'tier-tag--auth'
+                              : ''
                           }`}
                         >
-                          {step.executor_tier}
+                          {translateEnum(step.executor_tier)}
                         </span>
                       </div>
 
@@ -514,18 +517,18 @@ export function TasksView({
                       </div>
                     </div>
 
-                    <div className="dag-step-summary">{summaryLine}</div>
+                    <div className="dag-step-summary">{purifyDisplayText(rawSummary)}</div>
 
                     <div className="dag-step-evidence-bar">
-                      <span className="text-meta mono-tabular">
-                        tool: {step.tool_name}
+                      <span className="text-meta">
+                        执行组件：{translateToolName(step.tool_name)}
                       </span>
-                      <span className="text-meta mono-tabular">
-                        risk: {step.risk_level}
+                      <span className="text-meta">
+                        权限边界：{translateEnum(step.risk_level)}
                       </span>
                       {step.is_side_effect && (
-                        <span className="tier-tag mono-tabular" style={{ backgroundColor: 'var(--amber-100)', color: 'var(--amber-700)' }}>
-                          SIDE_EFFECT
+                        <span className="tier-tag" style={{ backgroundColor: 'var(--amber-100)', color: 'var(--amber-700)' }}>
+                          外部写操作
                         </span>
                       )}
                       {evHash && <HashChip value={evHash} head={12} tail={6} />}
@@ -544,9 +547,9 @@ export function TasksView({
               {(
                 [
                   ['all', '全部'],
-                  ['state', '状态跃迁'],
+                  ['state', '状态流转'],
                   ['evidence', '证据采集'],
-                  ['sentinel', 'Sentinel 边界'],
+                  ['sentinel', '安全边界'],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -564,7 +567,7 @@ export function TasksView({
           <div id="task-event-stream" className="event-stream-list">
             {mergedStream.length === 0 ? (
               <div className="paper-surface-body text-meta">
-                等待 Orchestrator、Kafka 总线与 Independent Verifier 推送实时事件...
+                等待任务编排器、消息事件流与独立核验器推送实时动态...
               </div>
             ) : (
               mergedStream.map((item) => (

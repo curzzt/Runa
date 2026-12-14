@@ -86,10 +86,10 @@ export function formatRelativeAge(
   }
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
   if (diffSec < 5) return '刚刚'
-  if (diffSec < 60) return `${diffSec}s ago`
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`
-  return `${Math.floor(diffSec / 86400)}d ago`
+  if (diffSec < 60) return `${diffSec} 秒前`
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  return `${Math.floor(diffSec / 86400)} 天前`
 }
 
 export function computeCountdown(
@@ -138,9 +138,9 @@ export function platformDisplayName(platform: string | null | undefined): string
       return '去哪儿网'
     case 'live_web':
     case 'web':
-      return '实时 Web 探测源'
+      return '实时网页探测源'
     default:
-      return platform || '未知来源'
+      return platform || '其他来源'
   }
 }
 
@@ -150,12 +150,12 @@ export function accessTierBadge(tier: string | null | undefined): {
 } {
   const key = (tier ?? '').toUpperCase()
   if (key.includes('AUTH') || key.includes('TIER3') || key.includes('L3') || key.includes('SESSION')) {
-    return { label: 'L3 授权会话', isAuth: true }
+    return { label: '三级·授权会话', isAuth: true }
   }
   if (key.includes('WEB') || key.includes('PLAYWRIGHT') || key.includes('TIER2') || key.includes('L2')) {
-    return { label: 'L2 确定性网页', isAuth: false }
+    return { label: '二级·确定性网页', isAuth: false }
   }
-  return { label: 'L1 实时接口', isAuth: false }
+  return { label: '一级·官方接口', isAuth: false }
 }
 
 export function badgeVariantForStatus(

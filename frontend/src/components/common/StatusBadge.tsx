@@ -1,6 +1,7 @@
 import { Check, Copy } from 'lucide-react'
 import { useState } from 'react'
 import { badgeVariantForStatus, shortHash } from '../../utils/format'
+import { translateEnum } from '../../utils/i18n'
 
 interface StatusBadgeProps {
   status: string | null | undefined
@@ -11,7 +12,7 @@ interface StatusBadgeProps {
 export function StatusBadge({ status, label, className = '' }: StatusBadgeProps) {
   const raw = (status ?? 'UNKNOWN').toUpperCase()
   const variant = badgeVariantForStatus(raw)
-  const display = label ?? raw
+  const display = translateEnum(label ?? raw)
 
   return (
     <span className={`semantic-badge semantic-badge--${variant} ${className}`.trim()}>

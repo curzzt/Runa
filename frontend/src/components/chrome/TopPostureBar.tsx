@@ -70,7 +70,7 @@ export function TopPostureBar({
     dbComp?.latency_ms != null
       ? `${Number(dbComp.latency_ms).toFixed(0)}ms`
       : backendOnline
-        ? 'OK'
+        ? '就绪'
         : '连接中'
 
   const redisOk = redisComp ? isUpStatus(redisComp.status) || Boolean(redisComp.mode) : backendOnline
@@ -78,26 +78,22 @@ export function TopPostureBar({
     redisComp?.latency_ms != null
       ? `${Number(redisComp.latency_ms).toFixed(0)}ms`
       : backendOnline
-        ? 'OK'
+        ? '就绪'
         : '连接中'
 
   const kafkaOk = kafkaComp ? isUpStatus(kafkaComp.status) || Boolean(kafkaComp.mode) : backendOnline
   const kafkaDetail =
-    kafkaComp?.mode === 'kafka_kraft'
-      ? 'KRaft'
-      : kafkaComp?.mode
-        ? String(kafkaComp.mode)
-        : wsConnected
-          ? 'OK'
-          : '连接中'
+    kafkaComp?.mode === 'memory_fallback'
+      ? '内存'
+      : wsConnected || backendOnline || kafkaComp?.mode === 'kafka_kraft'
+        ? '在线'
+        : '连接中'
 
   const xxlOk = xxlComp ? isUpStatus(xxlComp.status) || Boolean(xxlComp.primary) : backendOnline
   const xxlDetail =
-    xxlComp?.xxl_registered || xxlComp?.primary === 'xxl_job_admin'
-      ? 'Ready'
-      : backendOnline
-        ? 'OK'
-        : '连接中'
+    xxlComp?.xxl_registered || xxlComp?.primary === 'xxl_job_admin' || backendOnline
+      ? '在线'
+      : '连接中'
 
   const effectiveMode =
     config?.effective_planner ??
@@ -111,8 +107,8 @@ export function TopPostureBar({
         (config?.planner_mode ?? '').toLowerCase(),
       ))
   const llmDetail = isOpenAiActive
-    ? `${config?.llm_model || llmComp?.model || 'OpenAI'}`
-    : '确定性引擎'
+    ? `${config?.llm_model || llmComp?.model || '云端模型'}`
+    : '内置引擎'
 
   return (
     <>
@@ -120,47 +116,47 @@ export function TopPostureBar({
         <div className="os-brand-cluster">
           <h1 className="os-brand-wordmark">
             <span className="os-brand-seal" aria-hidden="true" />
-            <span>RUNA OS</span>
+            <span>Runa 智行中枢</span>
           </h1>
           <span className="os-brand-subtitle">
-            Personal Execution Agent Runtime
+            个人通用执行智能体系统
           </span>
         </div>
 
         <div className="infra-telemetry-strip" aria-label="基础设施连通态势">
-          <div id="status-pill-postgres" className="telemetry-pill" title="PostgreSQL 16 关系与 JSONB 持久化存储">
+          <div id="status-pill-postgres" className="telemetry-pill" title="关系与结构化业务数据库">
             <span
               className={`badge-dot ${pgOk ? 'badge-dot--jade' : 'badge-dot--amber'}`}
               aria-hidden="true"
             />
-            <span className="telemetry-pill-name">PG</span>
+            <span className="telemetry-pill-name">数据库</span>
             <span className="telemetry-pill-detail mono-tabular">{pgDetail}</span>
           </div>
 
-          <div id="status-pill-redis" className="telemetry-pill" title="Redis 7 分布式幂等锁与缓存">
+          <div id="status-pill-redis" className="telemetry-pill" title="分布式幂等锁与防重放缓存">
             <span
               className={`badge-dot ${redisOk ? 'badge-dot--jade' : 'badge-dot--amber'}`}
               aria-hidden="true"
             />
-            <span className="telemetry-pill-name">Redis</span>
+            <span className="telemetry-pill-name">缓存锁</span>
             <span className="telemetry-pill-detail mono-tabular">{redisDetail}</span>
           </div>
 
-          <div id="status-pill-kafka" className="telemetry-pill" title="Apache Kafka 3.8 KRaft 事件流总线">
+          <div id="status-pill-kafka" className="telemetry-pill" title="异步事件流消息总线">
             <span
               className={`badge-dot ${kafkaOk ? 'badge-dot--jade' : 'badge-dot--amber'}`}
               aria-hidden="true"
             />
-            <span className="telemetry-pill-name">Kafka</span>
+            <span className="telemetry-pill-name">事件流</span>
             <span className="telemetry-pill-detail mono-tabular">{kafkaDetail}</span>
           </div>
 
-          <div id="status-pill-xxljob" className="telemetry-pill" title="XXL-Job 分布式定时巡检调度器">
+          <div id="status-pill-xxljob" className="telemetry-pill" title="分布式定时巡检调度中心">
             <span
               className={`badge-dot ${xxlOk ? 'badge-dot--jade' : 'badge-dot--amber'}`}
               aria-hidden="true"
             />
-            <span className="telemetry-pill-name">XXL-Job</span>
+            <span className="telemetry-pill-name">定时调度</span>
             <span className="telemetry-pill-detail mono-tabular">{xxlDetail}</span>
           </div>
 
@@ -175,7 +171,7 @@ export function TopPostureBar({
               className={`badge-dot ${backendOnline ? 'badge-dot--jade' : 'badge-dot--stone'}`}
               aria-hidden="true"
             />
-            <span className="telemetry-pill-name">LLM</span>
+            <span className="telemetry-pill-name">规划脑</span>
             <span className="telemetry-pill-detail mono-tabular">{llmDetail}</span>
           </button>
         </div>
@@ -246,7 +242,7 @@ export function TopPostureBar({
           onClick={() => onSelectTab('sentinel')}
         >
           <ShieldCheck size={14} />
-          <span>Sentinel 安全与审批护盾</span>
+          <span>安全护盾与交易审批</span>
           {pendingApprovalsCount > 0 && (
             <span className="os-tab-counter is-amber mono-tabular">
               {pendingApprovalsCount}
@@ -280,7 +276,7 @@ export function TopPostureBar({
           onClick={() => onSelectTab('skills')}
         >
           <Sparkles size={14} />
-          <span>Skill 资产库与 XXL-Job 巡检</span>
+          <span>技能资产库与定时巡检</span>
           {skillsAndMonitorsCount > 0 && (
             <span className="os-tab-counter mono-tabular">
               {skillsAndMonitorsCount}

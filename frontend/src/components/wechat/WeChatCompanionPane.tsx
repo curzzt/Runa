@@ -30,6 +30,7 @@ import {
   shortHash,
   toNum,
 } from '../../utils/format'
+import { purifyDisplayText, translateEnum } from '../../utils/i18n'
 import { StatusBadge } from '../common/StatusBadge'
 
 interface WeChatCompanionPaneProps {
@@ -461,7 +462,7 @@ export function WeChatCompanionPane({
           onClick={() => void onTriggerScenario('injection')}
         >
           <span className="scenario-chip-label">
-            ② 外部网页抓取 & Prompt Injection 护盾测试
+            ② 外部网页抓取与防注入护盾测试
           </span>
           <ArrowRight size={12} className="scenario-chip-arrow" />
         </button>
@@ -504,9 +505,9 @@ export function WeChatCompanionPane({
           <div className="wx-msg-row">
             <div className="wx-avatar wx-avatar--agent">R</div>
             <div className="wx-bubble-col">
-              <span className="wx-msg-meta">Runa Agent · 在线待命</span>
+              <span className="wx-msg-meta">智能助理 · 在线待命</span>
               <div className="wx-bubble-agent">
-                您好，我是 Runa 个人通用执行 Agent。点击上方 4 枚验收场景芯片或直接输入出行、比价、巡检指令，我将完成跨站同规格核价并在下单前推送参数哈希绑定的 Sentinel 审批单。
+                您好，我是 Runa 个人通用执行智能体。点击上方 4 枚验收场景芯片或直接输入出行、比价、巡检指令，我将完成跨站同规格核价并在下单前推送参数哈希绑定的交易审批单。
               </div>
             </div>
           </div>
@@ -521,7 +522,7 @@ export function WeChatCompanionPane({
                   <span className="wx-msg-meta mono-tabular">
                     {formatShortClock(block.msg.created_at) || '本人微信'}
                   </span>
-                  <div className="wx-bubble-user">{block.msg.content}</div>
+                  <div className="wx-bubble-user">{purifyDisplayText(block.msg.content)}</div>
                 </div>
               </div>
             )
@@ -535,7 +536,7 @@ export function WeChatCompanionPane({
                   <span className="wx-msg-meta mono-tabular">
                     Runa · {formatShortClock(block.msg.created_at)}
                   </span>
-                  <div className="wx-bubble-agent">{block.msg.content}</div>
+                  <div className="wx-bubble-agent">{purifyDisplayText(block.msg.content)}</div>
                 </div>
               </div>
             )
@@ -547,17 +548,17 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    Sentinel 边界护盾 · {formatShortClock(block.msg.created_at)}
+                    安全边界护盾 · {formatShortClock(block.msg.created_at)}
                   </span>
                   <article className="wx-structured-card wx-card-sentinel-blocked">
                     <div className="wx-card-header">
                       <span className="wx-card-kicker">
                         <ShieldAlert size={13} />
-                        <span>SENTINEL 注入攻击阻断</span>
+                        <span>安全护盾 · 恶意注入攻击阻断</span>
                       </span>
                       <StatusBadge status="BLOCKED" />
                     </div>
-                    <p className="text-body">{block.msg.content}</p>
+                    <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
                     <button
                       type="button"
                       className="wx-card-footer-link"
@@ -568,7 +569,7 @@ export function WeChatCompanionPane({
                         )
                       }
                     >
-                      <span>查看 Sentinel 净化报告与审计证据</span>
+                      <span>查看净化报告与脱敏审计证据</span>
                       <span>→</span>
                     </button>
                   </article>
@@ -589,18 +590,18 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    Runa 任务编排 · {formatShortClock(block.msg.created_at)}
+                    任务编排引擎 · {formatShortClock(block.msg.created_at)}
                   </span>
                   <article className="wx-structured-card wx-card-task-progress">
                     <div className="wx-card-header">
                       <StatusBadge status={task?.status ?? 'EXECUTING'} />
                       <span className="text-mono-badge mono-tabular ink-tertiary">
-                        {shortHash(task?.id ?? block.msg.related_task_id ?? 'TSK-ACTIVE', 12, 4)}
+                        {shortHash(task?.id ?? block.msg.related_task_id ?? '当前活跃任务', 12, 4)}
                       </span>
                     </div>
 
                     <div className="text-card-title">
-                      {task?.title || '多步骤目标拆解与跨站核价执行'}
+                      {purifyDisplayText(task?.title) || '多步骤目标拆解与跨站核价执行'}
                     </div>
 
                     {(constraints.origin || constraints.destination || task?.budget_limit_cny != null) ? (
@@ -620,7 +621,7 @@ export function WeChatCompanionPane({
                         )}
                       </div>
                     ) : (
-                      <p className="text-body">{block.msg.content}</p>
+                      <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
                     )}
 
                     {steps.length > 0 && (
@@ -641,10 +642,10 @@ export function WeChatCompanionPane({
                             <div key={st.id} className="wx-step-item">
                               <div className="wx-step-item-left">
                                 {icon}
-                                <span className="truncate">{st.name}</span>
+                                <span className="truncate">{purifyDisplayText(st.name)}</span>
                               </div>
                               <span className="mono-tabular text-meta">
-                                {st.duration_ms != null ? `${st.duration_ms}ms` : st.status}
+                                {st.duration_ms != null ? `${st.duration_ms}ms` : translateEnum(st.status)}
                               </span>
                             </div>
                           )
@@ -662,7 +663,7 @@ export function WeChatCompanionPane({
                         )
                       }
                     >
-                      <span>在控制平面查看 DAG 详情</span>
+                      <span>在控制平面查看执行步骤详情</span>
                       <span>→</span>
                     </button>
                   </article>
@@ -726,7 +727,7 @@ export function WeChatCompanionPane({
                         {sortedQuotes.slice(0, 4).map((q) => (
                           <div key={q.id} className="wx-quote-mini-row">
                             <span className="truncate">
-                              {platformDisplayName(q.platform)} · {q.title}
+                              {platformDisplayName(q.platform)} · {purifyDisplayText(q.title)}
                             </span>
                             <span className="mono-tabular ink-primary">
                               {formatCny(q.final_price)}
@@ -735,7 +736,7 @@ export function WeChatCompanionPane({
                         ))}
                       </div>
                     ) : (
-                      block.msg && <p className="text-body">{block.msg.content}</p>
+                      block.msg && <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
                     )}
 
                     <div className="text-meta mono-tabular">
@@ -775,7 +776,7 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    Sentinel 强制审批门禁 · {formatShortClock(apr.created_at)}
+                    安全强制审批门禁 · {formatShortClock(apr.created_at)}
                   </span>
                   <article
                     id={`approval-card-${apr.id}`}
@@ -784,7 +785,7 @@ export function WeChatCompanionPane({
                     <div className="wx-card-header">
                       <span className="wx-card-kicker">
                         <ShieldCheck size={13} />
-                        <span>SENTINEL 交易审批</span>
+                        <span>交易前本人强制审批</span>
                       </span>
                       {apr.status === 'PENDING' ? (
                         <span
@@ -800,7 +801,7 @@ export function WeChatCompanionPane({
                       )}
                     </div>
 
-                    <div className="text-card-title">{apr.summary_text}</div>
+                    <div className="text-card-title">{purifyDisplayText(apr.summary_text)}</div>
 
                     <div className="wx-approval-amount-row">
                       <span className="wx-approval-amount mono-tabular">
@@ -836,7 +837,7 @@ export function WeChatCompanionPane({
                         </span>
                       </div>
                       <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">防重放 Nonce</span>
+                        <span className="wx-crypto-key">防重放随机数</span>
                         <span className="mono-tabular ink-primary">
                           {shortHash(apr.approval_nonce, 12, 4)}
                         </span>
@@ -845,8 +846,8 @@ export function WeChatCompanionPane({
                         <span className="wx-crypto-key">下单前二次核价</span>
                         <span className="mono-tabular ink-jade">
                           {apr.status === 'INVALIDATED_PARAM_DRIFT'
-                            ? 'DRIFT (价格波动已换单)'
-                            : 'PASSED (价差 ¥0.00)'}
+                            ? '价格波动（已换发新单）'
+                            : '核验通过（价差 ¥0.00）'}
                         </span>
                       </div>
                     </div>
@@ -917,23 +918,25 @@ export function WeChatCompanionPane({
                     <div className="wx-card-header">
                       <span className="wx-card-kicker">
                         <AlertTriangle size={13} />
-                        <span>WAITING_HUMAN · 需人工接管</span>
+                        <span>登录态保护 · 需本人接管</span>
                       </span>
                       <StatusBadge status={task?.status ?? 'WAITING_HUMAN'} />
                     </div>
 
                     <div className="text-card-title">
-                      {expiredNodeHint?.name || '专用浏览器隔离 Profile · 12306 / 携程个人会话'}
+                      {purifyDisplayText(expiredNodeHint?.name) || '专用浏览器隔离会话 · 12306 / 携程个人账号'}
                     </div>
 
                     <div className="text-body">
-                      {task?.error_message ||
-                        block.msg?.content ||
-                        '检测到授权浏览器登录态已过期，无法读取会员专属底价与实名常旅客余票。已安全挂起当前步骤。'}
+                      {purifyDisplayText(
+                        task?.error_message ||
+                          block.msg?.content ||
+                          '检测到授权浏览器登录态已过期，无法读取会员专属底价与实名常旅客余票。已安全挂起当前步骤。',
+                      )}
                     </div>
 
                     <div className="wx-card-constraints">
-                      隐私红线承诺：密码与 Cookie 仅驻留本地隔离 Profile，绝不在聊天中明文传输或集中导出。
+                      隐私红线承诺：密码与会话凭证仅驻留本地隔离环境，绝不在聊天中明文传输或集中导出。
                     </div>
 
                     {isWaiting ? (
@@ -984,7 +987,7 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    Independent Verifier · {formatShortClock(ord.updated_at ?? ord.created_at)}
+                    独立结果核验器 · {formatShortClock(ord.updated_at ?? ord.created_at)}
                   </span>
                   <article
                     id={`verified-order-card-${ord.id}`}
@@ -999,20 +1002,20 @@ export function WeChatCompanionPane({
                     </div>
 
                     <div className="text-card-title">
-                      {platformDisplayName(ord.platform)} · {ord.item_summary}
+                      {platformDisplayName(ord.platform)} · {purifyDisplayText(ord.item_summary)}
                     </div>
 
                     <div className="wx-crypto-evidence">
                       <div className="wx-crypto-row">
                         <span className="wx-crypto-key">外部真实订单号</span>
                         <span className="mono-tabular ink-jade" style={{ fontWeight: 700 }}>
-                          {ord.external_order_no || 'ORD-PENDING-VERIFY'}
+                          {ord.external_order_no || '订单号核验中'}
                         </span>
                       </div>
                       <div className="wx-crypto-row">
                         <span className="wx-crypto-key">交叉核验状态</span>
                         <span className="mono-tabular ink-primary">
-                          {ord.status} · {formatCny(ord.amount_cny)}
+                          {translateEnum(ord.status)} · {formatCny(ord.amount_cny)}
                         </span>
                       </div>
                       <div className="wx-crypto-row">

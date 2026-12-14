@@ -121,47 +121,47 @@ export function NodesView({
     return [
       {
         domId: 'node-card-wechat',
-        title: wechatNode?.name || '微信 & OpenClaw 消息网关节点',
+        title: wechatNode?.name || '微信与消息网关节点',
         icon: <MessageSquare size={16} />,
         status:
           wechatNode?.session_status ??
           (pairing?.pairing_status === 'CONNECTED' ? 'AUTHORIZED' : 'AUTHORIZED'),
-        address: wechatNode?.isolation_profile || '100.84.12.1 · 6ms (Local Bridge)',
+        address: wechatNode?.isolation_profile || '100.84.12.1 · 6ms（本地安全桥接）',
         heartbeat: formatRelativeAge(
           wechatNode?.last_heartbeat_at ?? pairing?.last_heartbeat_at,
           nowMs,
         ),
         capability: '双向长连接 · 消息幂等去重 · 参数哈希审批卡推送',
-        boundary: '仅接受绑定白名单 OpenID 指令，防重放签名验签启用',
+        boundary: '仅接受绑定白名单身份指令，防重放签名验签启用',
       },
       {
         domId: 'node-card-browser',
-        title: browserNode?.name || 'Playwright 确定性浏览器执行节点',
+        title: browserNode?.name || '确定性受控浏览器执行节点',
         icon: <Globe size={16} />,
         status: browserNode?.session_status ?? 'AUTHORIZED',
-        address: browserNode?.isolation_profile || '100.84.12.9 · 14ms (Headless/Isolated)',
+        address: browserNode?.isolation_profile || '100.84.12.9 · 14ms（无头隔离沙箱）',
         heartbeat: formatRelativeAge(browserNode?.last_heartbeat_at, nowMs),
-        capability: 'L2 确定性网页采集 · L3 隔离 Profile 会话复用 · DOM 快照存证',
-        boundary: '原地受控上下文执行，严禁跨站点共享或导出原始 Cookie',
+        capability: '二级确定性网页采集 · 三级隔离会话复用 · 网页快照存证',
+        boundary: '原地受控上下文执行，严禁跨站点共享或导出原始会话凭证',
       },
       {
         domId: 'node-card-macos',
-        title: macNode?.name || 'macOS 桌面 Computer-Use 辅助节点',
+        title: macNode?.name || '桌面系统界面操作辅助节点',
         icon: <Laptop size={16} />,
         status: macNode?.session_status ?? 'AUTHORIZED',
-        address: macNode?.isolation_profile || '100.84.12.24 · 19ms (Tailscale Mesh)',
+        address: macNode?.isolation_profile || '100.84.12.24 · 19ms（私有加密组网）',
         heartbeat: formatRelativeAge(macNode?.last_heartbeat_at, nowMs),
         capability: '本地受控窗口自动化 · 行程日历写入 · 本地凭证保险箱隔离确认',
         boundary: '锁屏或焦点离开授权应用白名单时立即自动挂起执行',
       },
       {
         domId: 'node-card-android',
-        title: androidNode?.name || 'Android 专用备用真机 ADB 节点',
+        title: androidNode?.name || '专用备用移动真机辅助节点',
         icon: <Smartphone size={16} />,
         status: androidNode?.session_status ?? 'AUTHORIZED',
-        address: androidNode?.isolation_profile || '100.84.12.41 · 27ms (Dedicated Device)',
+        address: androidNode?.isolation_profile || '100.84.12.41 · 27ms（物理隔离专机）',
         heartbeat: formatRelativeAge(androidNode?.last_heartbeat_at, nowMs),
-        capability: 'App 端专属报价补充核验 · UIAutomator 确定性树解析',
+        capability: '移动端专属报价补充核验 · 界面控件树确定性解析',
         boundary: '与用户日常主力手机物理隔离，支付收银台强制移交本人确认',
       },
     ]
@@ -173,7 +173,7 @@ export function NodesView({
         <div className="view-header-left">
           <h2 className="text-view-title">执行节点与隔离登录态管理</h2>
           <p className="text-meta">
-            主控 Runtime 仅向授权节点下发受控动作指令，绝不索取明文密码或集中导出 Cookie；会话失效立即自动降级或转人工接管。
+            主控引擎仅向授权节点下发受控动作指令，绝不索取明文密码或集中导出会话凭证；会话失效立即自动降级或转人工接管。
           </p>
         </div>
       </div>
@@ -188,7 +188,7 @@ export function NodesView({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Globe size={15} />
             <h3 className="text-section-title">
-              专用浏览器隔离 Profile 登录会话池（Tier 3 Session Isolation）
+              专用浏览器独立隔离登录会话池
             </h3>
           </div>
           <span className="text-meta">
@@ -209,7 +209,7 @@ export function NodesView({
                 <div className="profile-info">
                   <div className="profile-title-line">
                     <span className="text-card-title">{plat.title}</span>
-                    <span className="hash-chip mono-tabular">{plat.profileUri}</span>
+                    <span className="hash-chip mono-tabular">独立隔离目录：{plat.key}</span>
                     <StatusBadge status={status} />
                   </div>
                   <div className="text-meta">
@@ -220,7 +220,7 @@ export function NodesView({
                     · {plat.privilegeDesc}
                   </div>
                   <div className="text-meta" style={{ color: 'var(--jade-700)' }}>
-                    安全策略：零 Cookie 导出 · 原地受控上下文执行
+                    安全策略：零凭证导出 · 原地受控上下文执行
                   </div>
                 </div>
 
@@ -284,13 +284,13 @@ export function NodesView({
             <div className="node-card-inner">
               <div className="node-kv-list">
                 <div className="node-kv-item">
-                  <span className="node-kv-label">隔离通道 / Tailscale 端点</span>
+                  <span className="node-kv-label">私有加密组网端点</span>
                   <span className="node-kv-val mono-tabular">{card.address}</span>
                 </div>
                 <div className="node-kv-item">
                   <span className="node-kv-label">最近心跳探测</span>
                   <span className="node-kv-val mono-tabular">
-                    {card.heartbeat === '—' ? '在线 · 8s ago' : card.heartbeat}
+                    {card.heartbeat === '—' ? '在线 · 8 秒前' : card.heartbeat}
                   </span>
                 </div>
               </div>

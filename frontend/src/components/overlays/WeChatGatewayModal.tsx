@@ -135,16 +135,16 @@ export function WeChatGatewayModal({
                 <StatusBadge status="CONNECTED" />
               </div>
               <p className="text-meta" style={{ color: 'var(--ink-secondary)' }}>
-                所有对话指令直接写入 PostgreSQL `chat_messages` 并投递 Kafka `runa.inbound.messages`，支持自然语言发令、快捷文本审批（如发送 `同意 apr_xxx`）以及 5 类高密度交互卡片渲染。
+                所有对话指令直接持久化落库并投递至实时事件流总线，支持开放式自然语言发令、快捷文本审批以及 5 类高密度交互卡片双向同步渲染。
               </p>
             </div>
           )}
 
           {gatewayMode === 'openclaw' && (
             <div className="qr-pairing-frame">
-              <div className="qr-svg-box" aria-label="OpenClaw 扫码配对二维码">
+              <div className="qr-svg-box" aria-label="个人微信扫码配对二维码">
                 {/* 精密几何 SVG 配对码（零伪造占位图） */}
-                <svg viewBox="0 0 120 120" width="124" height="124" role="img" aria-label="OpenClaw QR Matrix">
+                <svg viewBox="0 0 120 120" width="124" height="124" role="img" aria-label="微信扫码矩阵">
                   <rect width="120" height="120" fill="#FFFFFF" />
                   <rect x="8" y="8" width="32" height="32" fill="#1A1F29" />
                   <rect x="13" y="13" width="22" height="22" fill="#FFFFFF" />
@@ -174,22 +174,21 @@ export function WeChatGatewayModal({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="text-card-title">
-                    @tencent-weixin/openclaw-weixin 桥接通道
+                    个人微信扫码桥接通道
                   </span>
                   <StatusBadge status={pairing?.pairing_status ?? 'CONNECTED'} />
                 </div>
 
                 <div className="text-meta mono-tabular">
-                  绑定主控号：{pairing?.bound_account || 'wxid_runa_owner_01 (Runa个人主控号)'}
+                  绑定主控号：{pairing?.bound_account || '个人主控微信号'}
                 </div>
                 <div className="text-meta mono-tabular">
-                  会话标识：{pairing?.qr_session_id || 'oc_pair_active_01'} · 心跳:{' '}
-                  {formatIsoTime(pairing?.last_heartbeat_at)}
+                  最近心跳时间：{formatIsoTime(pairing?.last_heartbeat_at)}
                 </div>
 
                 <div className="text-meta" style={{ color: 'var(--ink-secondary)' }}>
                   <ShieldCheck size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                  安全边界：严格校验发送者白名单 OpenID 与 <code className="mono-tabular">external_msg_id</code> Redis 幂等去重，拒绝非本人群聊指令触发 L3 交易。
+                  安全边界：严格校验发送者白名单身份与消息唯一标识幂等去重，拒绝非本人群聊指令触发任何交易操作。
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
@@ -231,7 +230,7 @@ export function WeChatGatewayModal({
             <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="form-field">
                 <label className="form-label" htmlFor="input-wecom-webhook">
-                  Webhook 回调接收端点（支持 HMAC / X-OpenClaw-Token 验签）
+                  企业微信回调接收地址（支持签名与令牌双重校验）
                 </label>
                 <input
                   id="input-wecom-webhook"
@@ -242,7 +241,7 @@ export function WeChatGatewayModal({
                 />
               </div>
               <div className="text-meta">
-                所有外部回调均经过 <code className="mono-tabular">runa:wechat:dedup:&#123;external_msg_id&#125;</code> 1 小时幂等去重屏障，避免网关超时重发导致重复立项。
+                所有外部回调均经过 1 小时消息唯一标识幂等去重屏障，避免网关超时重发导致重复立项。
               </div>
             </div>
           )}

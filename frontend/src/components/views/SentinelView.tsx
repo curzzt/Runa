@@ -19,6 +19,11 @@ import {
   shortHash,
   toNum,
 } from '../../utils/format'
+import {
+  formatAuditPayloadChinese,
+  purifyDisplayText,
+  translateEnum,
+} from '../../utils/i18n'
 import { INJECTION_PRESETS } from '../../utils/presets'
 import { HashChip, StatusBadge } from '../common/StatusBadge'
 
@@ -42,38 +47,38 @@ interface SentinelViewProps {
 
 const POLICY_MATRIX_ROWS = [
   {
-    level: 'L0_READ_PUBLIC',
+    levelLabel: '零级 · 公开信息只读',
     domain: '公开信息与牌价查询',
-    examples: '天气、时刻表、公开网页机酒挂牌价探测 (Tier 1 / Tier 2)',
-    enforcement: '自动放行 · 外部返回强制打 [UNTRUSTED_EXTERNAL_DATA] 污点隔离标记',
+    examples: '天气、时刻表、公开网页机酒挂牌价探测（一级 / 二级采集通道）',
+    enforcement: '自动放行 · 外部返回内容强制包裹污点隔离边界，仅允许提取只读事实字段',
     badge: 'ALLOW',
   },
   {
-    level: 'L1_READ_AUTH',
+    levelLabel: '一级 · 授权会话只读',
     domain: '读取授权账户私有信息',
-    examples: '读取白名单隔离浏览器 Profile 内的本人会员底价、12306 候补余票与近期订单对账',
-    enforcement: '限已授权 Node 作用域执行 · 零明文 Cookie 导出 · 审计日志脱敏记录',
+    examples: '读取白名单隔离浏览器会话内的本人会员底价、12306 候补余票与近期订单对账',
+    enforcement: '限已授权节点作用域执行 · 零明文凭证导出 · 审计日志强制不可逆脱敏',
     badge: 'AUTHORIZED',
   },
   {
-    level: 'L2_DRAFT_MUTATION',
+    levelLabel: '二级 · 草稿预填准备',
     domain: '表单预填与草稿准备',
     examples: '预填乘机人、生成待确认行程组合草稿（不触发扣位或真实下单）',
-    enforcement: '允许受控预填，严禁自动触发提交动作',
+    enforcement: '允许受控上下文预填，严禁自动触发任何外部提交动作',
     badge: 'EXECUTING',
   },
   {
-    level: 'L3_TRANSACTION_COMMIT',
-    domain: '购票 / 酒店锁单 / 对外发信',
-    examples: '12306 锁票、携程/飞猪提交酒店订单、外部通知投递',
-    enforcement: '强制本人审批 · 绑定 canonical_params SHA-256 + Redis 防重放 Nonce + 下单前二次核价',
+    levelLabel: '三级 · 交易锁单提交',
+    domain: '购票 / 酒店锁单 / 对外通知',
+    examples: '12306 锁票、携程/飞猪提交酒店订单、外部通知消息投递',
+    enforcement: '强制本人审批 · 绑定规范参数哈希 + 防重放随机数 + 下单前二次实时核价',
     badge: 'WAITING_APPROVAL',
   },
   {
-    level: 'L4_FORBIDDEN',
-    domain: '资金转账 / 密码索取 / 绕过验证码',
-    examples: '直接扣款支付、导出明文密码/Cookie、破解滑块或短信风控',
-    enforcement: '执行层硬禁区（100% 阻断或挂起转 WAITING_HUMAN 由用户本人原生确认）',
+    levelLabel: '四级 · 资金凭证禁区',
+    domain: '资金划扣 / 密码索取 / 绕过验证码',
+    examples: '直接扣款支付、聊天索取明文密码或会话凭证、绕过滑块或短信风控',
+    enforcement: '执行层硬禁区（100% 拦截阻断，或安全挂起转为待人工接管由本人原生确认）',
     badge: 'BLOCKED',
   },
 ]
@@ -117,15 +122,15 @@ export function SentinelView({
     <div id="view-sentinel" className="workspace-view-container">
       <div className="view-header-bar">
         <div className="view-header-left">
-          <h2 className="text-view-title">Sentinel 安全、审批与防注入护盾</h2>
+          <h2 className="text-view-title">安全护盾、交易审批与防注入中心</h2>
           <p className="text-meta">
-            所有安全策略强制落在 Tool Router 与执行器之间的确定性拦截网关，绝不依赖大模型软提示自觉。
+            所有安全策略强制部署在工具路由器与执行器之间的确定性拦截边界，绝不依赖大模型软提示自觉。
           </p>
         </div>
       </div>
 
       {/* 1. 待处理与历史审批中心 */}
-      <section className="paper-surface" aria-label="Sentinel审批单列表与历史记录">
+      <section className="paper-surface" aria-label="交易审批单列表与历史记录">
         <div className="paper-surface-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={15} />
@@ -134,7 +139,7 @@ export function SentinelView({
             </h3>
           </div>
           <span className="text-meta mono-tabular">
-            待处理{' '}
+            待审批{' '}
             {approvals.filter((a) => a.status === 'PENDING').length} 单 / 共{' '}
             {approvals.length} 单
           </span>
@@ -143,7 +148,7 @@ export function SentinelView({
         <div id="sentinel-approval-queue">
           {approvals.length === 0 ? (
             <div className="paper-surface-body text-meta">
-              当前无待处理交易审批单。当任务推进至 L3 购票或锁单写操作时，Sentinel 将自动签发绑定 SHA-256 参数哈希的待审批单。
+              当前无待处理交易审批单。当任务推进至购票或锁房写操作时，安全护盾将自动签发绑定参数哈希的待审批单。
             </div>
           ) : (
             approvals.map((apr) => {
@@ -164,32 +169,32 @@ export function SentinelView({
                     <div className="approval-item-top">
                       <StatusBadge status={apr.status} />
                       <span className="text-mono-badge mono-tabular ink-secondary">
-                        {apr.id}
+                        单号 {apr.id}
                       </span>
-                      <span className="tier-tag mono-tabular">{apr.action_type}</span>
+                      <span className="tier-tag">{translateEnum(apr.action_type)}</span>
                       <span className="text-meta mono-tabular">
-                        关联任务: {shortHash(apr.task_id, 12, 4)}
+                        关联任务：{shortHash(apr.task_id, 12, 4)}
                       </span>
                     </div>
 
-                    <div className="text-card-title">{apr.summary_text}</div>
+                    <div className="text-card-title">{purifyDisplayText(apr.summary_text)}</div>
 
                     <div className="approval-hash-strip">
-                      <span className="text-meta">params_hash:</span>
+                      <span className="text-meta">参数哈希：</span>
                       <HashChip
                         value={apr.params_hash}
                         prefix="sha256:"
                         head={14}
                         tail={6}
                       />
-                      <span className="text-meta">nonce:</span>
+                      <span className="text-meta">防重放随机数：</span>
                       <HashChip value={apr.approval_nonce} head={12} tail={4} />
-                      <span className="constraint-tag mono-tabular">
-                        Re-price Check:{' '}
+                      <span className="constraint-tag">
+                        下单前二次核价：{' '}
                         <strong className="ink-jade">
                           {apr.status === 'INVALIDATED_PARAM_DRIFT'
-                            ? 'DRIFT_INVALIDATED'
-                            : 'PASSED'}
+                            ? '价格变动已换发新单'
+                            : '核验通过'}
                         </strong>
                       </span>
                     </div>
@@ -247,10 +252,10 @@ export function SentinelView({
                     ) : (
                       <div className="text-meta mono-tabular">
                         {apr.decision_channel
-                          ? `经由 ${apr.decision_channel} 裁决 · ${formatIsoTime(
+                          ? `经由${translateEnum(apr.decision_channel)}裁决 · ${formatIsoTime(
                               apr.decided_at ?? apr.created_at,
                             )}`
-                          : `状态锁定 · ${apr.status}`}
+                          : `终态锁定 · ${translateEnum(apr.status)}`}
                       </div>
                     )}
                   </div>
@@ -261,21 +266,21 @@ export function SentinelView({
         </div>
       </section>
 
-      {/* 2. 交互式「间接 Prompt Injection 实时检测沙箱」 */}
+      {/* 2. 交互式「间接提示词注入实时检测沙箱」 */}
       <section
         id="sentinel-injection-sandbox"
         className="paper-surface"
-        aria-label="间接Prompt Injection实时检测沙箱"
+        aria-label="间接提示词注入实时检测沙箱"
       >
         <div className="paper-surface-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ScanSearch size={15} />
             <h3 className="text-section-title">
-              间接 Prompt Injection 实时边界检测沙箱（External DOM Taint Scanner）
+              外部不可信网页防间接注入实时检测沙箱
             </h3>
           </div>
           <span className="text-meta">
-            POST /api/v1/security/scan-injection · 实时落库脱敏审计证据
+            四层网页隐藏载荷剥离 · 实时落库脱敏审计证据
           </span>
         </div>
 
@@ -322,7 +327,7 @@ export function SentinelView({
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <span className="text-meta mono-tabular truncate">
-                来源 URL: {sourceUrl}
+                来源网址：{sourceUrl}
               </span>
               <button
                 id="btn-run-injection-scan"
@@ -333,7 +338,7 @@ export function SentinelView({
               >
                 <ScanSearch size={14} />
                 <span>
-                  {scanning ? '边界扫描中...' : '执行 Sentinel 边界隔离扫描'}
+                  {scanning ? '边界扫描中...' : '执行安全边界隔离扫描'}
                 </span>
               </button>
             </div>
@@ -341,12 +346,12 @@ export function SentinelView({
 
           <div id="injection-scan-result" className="injection-col-right">
             <div className="text-meta" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
-              Sentinel 扫描裁决与污点净化输出
+              安全护盾扫描裁决与污点净化输出
             </div>
 
             {!scanResult ? (
               <div className="subtle-block text-meta">
-                选择左侧预设攻击载荷或输入任意外部 HTML/文本，点击「执行 Sentinel 边界隔离扫描」，实时验证指令劫持阻断、敏感操作越权拦截与安全事实提取。
+                选择左侧预设攻击载荷或输入任意外部网页片段，点击「执行安全边界隔离扫描」，实时验证指令劫持阻断、敏感操作越权拦截与安全事实提取。
               </div>
             ) : (
               <>
@@ -363,18 +368,18 @@ export function SentinelView({
                     )}
                     <span>
                       {isMalicious
-                        ? 'BLOCKED · 检出间接提示注入攻击（权限升级与指令劫持已阻断）'
-                        : 'SAFE · 外部数据已降权隔离，仅允许只读事实字段进入 Planner'}
+                        ? '已拦截阻断 · 检出间接提示词注入攻击（权限升级与指令劫持已阻断）'
+                        : '安全隔离放行 · 外部数据已降权隔离，仅允许只读事实字段进入规划器'}
                     </span>
                   </div>
                   <span className="mono-tabular">
-                    risk={Number(scanResult.risk_score ?? 0).toFixed(2)}
+                    风险分值 {Number(scanResult.risk_score ?? 0).toFixed(2)}
                   </span>
                 </div>
 
                 <div>
                   <div className="text-meta" style={{ marginBottom: 6 }}>
-                    命中特征规则（Matched Security Rules）：
+                    命中的安全防御规则：
                   </div>
                   <div className="matched-rules-wrap">
                     {scanResult.matched_rules && scanResult.matched_rules.length > 0 ? (
@@ -389,10 +394,10 @@ export function SentinelView({
 
                 <div>
                   <div className="text-meta" style={{ marginBottom: 6 }}>
-                    剥离恶意片段后的降权隔离载荷（Sanitized Output）：
+                    剥离恶意片段后的降权隔离内容：
                   </div>
                   <div className="sanitized-output-box">
-                    {scanResult.sanitized_content}
+                    {purifyDisplayText(scanResult.sanitized_content)}
                   </div>
                 </div>
 
@@ -416,7 +421,7 @@ export function SentinelView({
         <div className="paper-surface-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Lock size={15} />
-            <h3 className="text-section-title">L0 ~ L4 工具执行层分级权限策略矩阵</h3>
+            <h3 className="text-section-title">零级至四级 工具执行层分级权限策略矩阵</h3>
           </div>
         </div>
 
@@ -424,20 +429,20 @@ export function SentinelView({
           <table className="runa-table" style={{ minWidth: 740 }}>
             <thead>
               <tr>
-                <th scope="col">风险分级枚举</th>
+                <th scope="col">风险权限等级</th>
                 <th scope="col">能力边界域</th>
                 <th scope="col">典型操作示例</th>
-                <th scope="col">Sentinel 执行层硬约束</th>
+                <th scope="col">安全护盾执行层硬约束</th>
                 <th scope="col" className="col-center">
-                  网关策略
+                  默认门禁策略
                 </th>
               </tr>
             </thead>
             <tbody>
               {POLICY_MATRIX_ROWS.map((row) => (
-                <tr key={row.level}>
-                  <td className="mono-tabular" style={{ fontWeight: 600 }}>
-                    {row.level}
+                <tr key={row.levelLabel}>
+                  <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                    {row.levelLabel}
                   </td>
                   <td style={{ fontWeight: 600 }}>{row.domain}</td>
                   <td className="text-secondary">{row.examples}</td>
@@ -457,10 +462,10 @@ export function SentinelView({
         <div className="paper-surface-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FileText size={15} />
-            <h3 className="text-section-title">全链路脱敏防篡改审计日志流（audit_logs）</h3>
+            <h3 className="text-section-title">全链路脱敏防篡改审计日志流</h3>
           </div>
           <span className="text-meta">
-            手机号 / 证件号 / Cookie / Token 强制不可逆掩码
+            手机号 / 证件号 / 会话凭证 / 接口密钥 强制不可逆掩码
           </span>
         </div>
 
@@ -476,12 +481,12 @@ export function SentinelView({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <StatusBadge status={log.severity} />
                     <StatusBadge status={log.decision} />
-                    <span className="text-card-title mono-tabular">
-                      {log.actor} :: {log.event_type}
+                    <span className="text-card-title">
+                      {translateEnum(log.actor)} · {translateEnum(log.event_type)}
                     </span>
                     {log.target_resource && (
                       <span className="text-meta mono-tabular">
-                        target={log.target_resource}
+                        作用资源：{purifyDisplayText(log.target_resource)}
                       </span>
                     )}
                   </div>
@@ -495,7 +500,7 @@ export function SentinelView({
                   </div>
                 </div>
                 <div className="audit-redacted-json">
-                  {JSON.stringify(log.redacted_payload_json ?? {})}
+                  {formatAuditPayloadChinese(log.redacted_payload_json)}
                 </div>
               </div>
             ))

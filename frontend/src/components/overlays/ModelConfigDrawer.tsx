@@ -124,7 +124,7 @@ function ModelConfigDrawerPanel({
 
         <div className="drawer-body">
           <div className="text-meta" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
-            选择决策层规划路由模式（Pluggable Planner Mode）
+            选择决策层规划路由模式
           </div>
 
           <div className="engine-mode-stack">
@@ -139,12 +139,12 @@ function ModelConfigDrawerPanel({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="text-card-title">
                   <Cpu size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                  内置确定性智能规划引擎（Deterministic Smart Engine）
+                  内置确定性智能规划引擎
                 </span>
                 {engineType === 'builtin' && <CheckCircle2 size={15} className="ink-jade" />}
               </div>
               <span className="text-meta">
-                开箱即用，无需外部 API Key 即可基于意图槽位提取与领域 DAG 模板 100% 跑通跨站比价、审批下单、防注入拦截与定时巡检闭环。
+                开箱即用，无需外部接口密钥即可基于意图槽位提取与领域规划模板 100% 跑通跨站比价、审批下单、防注入拦截与定时巡检闭环。
               </span>
             </button>
 
@@ -159,12 +159,12 @@ function ModelConfigDrawerPanel({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="text-card-title">
                   <KeyRound size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                  OpenAI 兼容大模型 API（DeepSeek / Qwen / GPT / Claude Proxy）
+                  通用兼容云端大模型接口（支持 DeepSeek / 通义千问 / OpenAI 等）
                 </span>
                 {engineType === 'openai' && <CheckCircle2 size={15} className="ink-jade" />}
               </div>
               <span className="text-meta">
-                接入任意 OpenAI 兼容端点驱动开放式意图规划；当上游超时或限流时自动无损降级至本地确定性引擎。
+                接入任意兼容大模型服务驱动开放式意图规划；当上游超时或限流时自动无损降级至本地确定性引擎。
               </span>
             </button>
           </div>
@@ -172,7 +172,7 @@ function ModelConfigDrawerPanel({
           <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="form-field">
               <label className="form-label" htmlFor="input-llm-base-url">
-                API Base URL
+                大模型服务接口地址
               </label>
               <input
                 id="input-llm-base-url"
@@ -186,7 +186,7 @@ function ModelConfigDrawerPanel({
 
             <div className="form-field">
               <label className="form-label" htmlFor="input-llm-api-key">
-                API Key（安全红线：后端仅返回掩码状态，绝不明文回显至聊天或审计流）
+                接口访问密钥（安全红线：后端仅返回脱敏状态，绝不明文回显至聊天或审计流）
               </label>
               <input
                 id="input-llm-api-key"
@@ -194,8 +194,8 @@ function ModelConfigDrawerPanel({
                 className="input-control mono-tabular"
                 placeholder={
                   config?.llm_api_key_configured
-                    ? `已配置 (${config.llm_api_key_masked || 'sk-****'}) — 留空保持不变`
-                    : 'sk-...'
+                    ? `已配置（密钥已脱敏隐藏）— 留空保持不变`
+                    : '请输入大模型接口密钥...'
                 }
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
@@ -204,7 +204,7 @@ function ModelConfigDrawerPanel({
 
             <div className="form-field">
               <label className="form-label" htmlFor="input-llm-model-name">
-                Model 标识
+                模型名称
               </label>
               <input
                 id="input-llm-model-name"

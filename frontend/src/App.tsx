@@ -32,7 +32,8 @@ import type {
   WorkspaceTab,
   WsEventEnvelope,
 } from './types/runa'
-import { formatCny } from './utils/format'
+import { formatCny, platformDisplayName } from './utils/format'
+import { purifyDisplayText } from './utils/i18n'
 import { INJECTION_PRESETS } from './utils/presets'
 
 const ACTIVE_TRANSITIONAL_STATES = new Set([
@@ -267,10 +268,10 @@ export function App() {
 
   const formatError = (err: unknown): string => {
     if (err instanceof ApiError) {
-      return `${err.code}: ${err.message}`
+      return purifyDisplayText(err.message)
     }
     if (err instanceof Error) {
-      return err.message
+      return purifyDisplayText(err.message)
     }
     return '操作请求异常'
   }
@@ -397,7 +398,7 @@ export function App() {
       )
       pushToast(
         taskId
-          ? `检测到登录态失效，任务 ${taskId} 已安全挂起至 WAITING_HUMAN`
+          ? `检测到登录态失效，任务 ${taskId} 已安全挂起转为「待人工接管」`
           : '已触发登录态失效人工接管场景',
         'warn',
       )
@@ -418,7 +419,7 @@ export function App() {
       await refreshCoreData(approval.task_id)
       pushToast(
         decision === 'APPROVE'
-          ? 'Sentinel 参数哈希与 Nonce 验签通过，已推进幂等下单与独立 Verifier 核验'
+          ? '参数哈希与防重放随机数验签通过，已推进幂等下单与独立结果核验'
           : '已驳回该笔交易审批，任务已安全终止，零外部写副作用',
         decision === 'APPROVE' ? 'success' : 'warn',
       )
@@ -470,7 +471,7 @@ export function App() {
       await refreshCoreData(taskId)
       pushToast(
         resolution === 'RESUME_RETRY'
-          ? '已恢复隔离 Profile 会话授权并继续推进暂停的 DAG 步骤'
+          ? '已恢复隔离会话授权并继续推进暂停步骤'
           : '已切换至公开网页牌价降级模式继续执行',
       )
       window.setTimeout(() => {
@@ -499,7 +500,7 @@ export function App() {
       await refreshCoreData(created.id)
       triggerFlash(created.id)
       pushToast(
-        '已创建「模拟下单超时」演练任务：批准审批单后将模拟上游超时进入 UNKNOWN_OUTCOME，供验证先查后试对账',
+        '已创建「模拟下单超时」演练任务：批准审批单后将模拟上游响应超时进入「超时待对账」状态，供验证先查后试对账',
         'warn',
       )
       window.setTimeout(() => {
@@ -591,8 +592,8 @@ export function App() {
     if (logs) setAuditLogs(logs)
     pushToast(
       res.is_malicious || res.decision.toUpperCase() === 'BLOCK'
-        ? `Sentinel 阻断恶意注入载荷 (risk=${Number(res.risk_score).toFixed(2)})`
-        : 'Sentinel 扫描通过：外部内容已打污点标签安全隔离',
+        ? `安全护盾已阻断恶意注入载荷（风险分值 ${Number(res.risk_score).toFixed(2)}）`
+        : '安全护盾扫描通过：外部内容已打污点标签安全隔离',
       res.is_malicious ? 'warn' : 'success',
     )
   }
@@ -637,8 +638,8 @@ export function App() {
       await refreshCoreData()
       pushToast(
         action === 'EXPIRE_SESSION'
-          ? `已将 ${platform} 隔离 Profile 置为 SESSION_EXPIRED（后续会员查价将自动降级或转人工接管）`
-          : `已恢复 ${platform} 隔离 Profile 会话授权 (AUTHORIZED)`,
+          ? `已将 ${platformDisplayName(platform)} 隔离会话置为「会话已过期」（后续会员查价将自动降级或转人工接管）`
+          : `已恢复 ${platformDisplayName(platform)} 隔离会话授权（已授权有效）`,
         action === 'EXPIRE_SESSION' ? 'warn' : 'success',
       )
     } catch (err) {

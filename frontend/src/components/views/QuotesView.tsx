@@ -141,7 +141,7 @@ export function QuotesView({
 
         <td className="col-num mono-tabular">
           <span className="text-meta" style={{ marginRight: 4 }}>
-            {q.currency || 'CNY'}
+            人民币
           </span>
           <span>{formatCny(q.listed_price)}</span>
         </td>
@@ -192,7 +192,7 @@ export function QuotesView({
         <div className="view-header-left">
           <h2 className="text-view-title">全网同规格比价核验台</h2>
           <p className="text-meta">
-            Independent Verifier 强制对齐日期、人数、席别/房型、含税结算总价与退改规则；未取得字段诚实显示为等宽 —。
+            独立核验器强制对齐日期、人数、席别/房型、含税结算总价与退改规则；未取得字段诚实显示为等宽 —。
           </p>
         </div>
       </div>
@@ -214,8 +214,8 @@ export function QuotesView({
           <span className="constraint-tag mono-tabular">
             出行人数 <strong>{String(constraints.passenger_count ?? 2)} 成人</strong>
           </span>
-          <span className="constraint-tag mono-tabular">
-            统一币种 <strong>CNY (含税费结算对齐)</strong>
+          <span className="constraint-tag">
+            统一币种 <strong>人民币（含税费结算对齐）</strong>
           </span>
           <span className="constraint-tag mono-tabular">
             预算红线 <strong>{formatCny(budgetCeiling)}</strong>
@@ -245,10 +245,10 @@ export function QuotesView({
                 </th>
                 <th scope="col">班次 / 房型规格</th>
                 <th scope="col" className="col-num">
-                  币种 &amp; 公开牌价
+                  币种与公开牌价
                 </th>
                 <th scope="col" className="col-num">
-                  会员会话专属价 &amp; 条件
+                  会员会话专属价与条件
                 </th>
                 <th scope="col" className="col-num">
                   税费 / 基建燃油
@@ -257,7 +257,7 @@ export function QuotesView({
                   双人含税总价
                 </th>
                 <th scope="col">退改与取消规则</th>
-                <th scope="col">采集时间 (observed_at)</th>
+                <th scope="col">实时采集时间</th>
                 <th scope="col" className="col-center">
                   独立核验状态
                 </th>
@@ -309,7 +309,7 @@ export function QuotesView({
       >
         <div className="bundle-calc-summary">
           <div className="text-meta" style={{ fontWeight: 600 }}>
-            Independent Verifier 全局最优组合测算
+            独立核验器全局最优组合测算
           </div>
           <div className="bundle-math-line mono-tabular">
             {combinedTotal !== null ? (
@@ -335,7 +335,7 @@ export function QuotesView({
               onClick={onSwitchToSentinel}
             >
               <ShieldCheck size={13} />
-              <span>前往 Sentinel 交易审批台核验参数哈希</span>
+              <span>前往安全审批台核验参数哈希</span>
             </button>
           </div>
         </div>
@@ -343,7 +343,7 @@ export function QuotesView({
         <div className="uncovered-stone-box">
           <div className="uncovered-title">
             <AlertCircle size={13} />
-            <span>未覆盖渠道与合规边界诚实披露（Uncovered Sources Disclosure）</span>
+            <span>未覆盖渠道与合规边界诚实披露</span>
           </div>
           <ul className="uncovered-list">
             {uncoveredSources.map((src, idx) => (
