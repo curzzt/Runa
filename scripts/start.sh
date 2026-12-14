@@ -23,22 +23,27 @@ if ! docker compose up -d xxl-job-admin 2>/dev/null; then
   fi
 fi
 
-echo "[3/4] Starting Runa FastAPI Agent Runtime on :8000..."
-if ! ss -ltn | grep -q ':8000 '; then
+RUNA_API_PORT="${RUNA_API_PORT:-8000}"
+RUNA_WEB_PORT="${RUNA_WEB_PORT:-15173}"
+export VITE_API_PORT="$RUNA_API_PORT"
+export RUNA_API_ORIGIN="http://127.0.0.1:${RUNA_API_PORT}"
+
+echo "[3/4] Starting Runa FastAPI Agent Runtime on :${RUNA_API_PORT}..."
+if ! ss -ltn | grep -q ":${RUNA_API_PORT} "; then
   (cd "$ROOT_DIR/backend" && nohup "$ROOT_DIR/backend/.venv/bin/uvicorn" app.main:app \
-    --host 0.0.0.0 --port 8000 > /tmp/runa-backend.log 2>&1 &)
+    --host 0.0.0.0 --port "$RUNA_API_PORT" > /tmp/runa-backend.log 2>&1 &)
 fi
 
-echo "[4/4] Starting Runa React + TypeScript + Vite Web OS on :5173..."
+echo "[4/4] Starting Runa React + TypeScript + Vite Web OS on :${RUNA_WEB_PORT}..."
 if [ ! -d "$ROOT_DIR/frontend/node_modules" ]; then
   (cd "$ROOT_DIR/frontend" && npm install)
 fi
-if ! ss -ltn | grep -q ':5173 '; then
-  (cd "$ROOT_DIR/frontend" && nohup npm run dev -- --host 0.0.0.0 --port 5173 \
+if ! ss -ltn | grep -q ":${RUNA_WEB_PORT} "; then
+  (cd "$ROOT_DIR/frontend" && nohup npm run dev -- --host 0.0.0.0 --port "$RUNA_WEB_PORT" \
     > /tmp/runa-frontend.log 2>&1 &)
 fi
 
 echo "Runa Personal AI OS is running:"
-echo "  - Web OS & WeChat Companion : http://localhost:5173"
-echo "  - FastAPI REST & WebSocket  : http://localhost:8000/api/v1/system/health"
+echo "  - Web OS & WeChat Companion : http://localhost:${RUNA_WEB_PORT}"
+echo "  - FastAPI REST & WebSocket  : http://localhost:${RUNA_API_PORT}/api/v1/system/health"
 echo "  - XXL-Job Admin Protocol    : http://localhost:8080/xxl-job-admin/api/health"

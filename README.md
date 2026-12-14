@@ -59,7 +59,7 @@ flowchart TB
     subgraph Entry["交互与边缘消息接入层"]
         WX1["个人微信<br/>(@tencent-weixin/openclaw-weixin)"]
         WX2["企业微信 Webhook"]
-        UI["Runa Web OS 双模态控制台 (:5173)<br/>(内置微信协同终端 + 5 大控制视图)"]
+        UI["Runa Web OS 双模态控制台 (:15173)<br/>(内置微信协同终端 + 5 大控制视图)"]
     end
 
     subgraph Gateway["网关与事件总线层"]
@@ -148,7 +148,7 @@ Runa 从架构第一天起将安全控制强制部署在**工具执行边界（`
 | 组件 | 版本 / 镜像 | 默认端口 | 容器内存限制 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
 | **FastAPI Runtime** | Python `3.12+` / FastAPI / SQLAlchemy `2.0` | `8000` | ~180 MB | 核心编排引擎、Sentinel、Verifier、REST API、WebSocket、XXL-Job 执行器 |
-| **Web OS Console** | React `19` / TypeScript `5` / Vite `8` / Vanilla CSS | `5173` | ~90 MB (Dev) | 微信协同终端 + 5 大控制平面工作视图（生产构建静态产物仅 `~116 KB` gzip） |
+| **Web OS Console** | React `19` / TypeScript `5` / Vite `8` / Vanilla CSS | `15173` | ~90 MB (Dev) | 微信协同终端 + 5 大控制平面工作视图（生产构建静态产物仅 `~116 KB` gzip） |
 | **PostgreSQL** | `postgres:16-alpine` | `5432` | `256 MB` | 10 张持久化业务、订单账本、报价矩阵、Skill 版本库与脱敏审计表 |
 | **Redis** | `redis:7-alpine` | `6379` | `160 MB` | AOF 持久化、分布式幂等锁、防重放 Nonce、一次性执行令牌、消息去重 |
 | **Apache Kafka** | `apache/kafka:3.8.0` (KRaft 模式) | `9092` | `448 MB` | 免 ZooKeeper 轻量事件流总线（JVM Heap `-Xmx256M -Xms128M`） |
@@ -175,7 +175,7 @@ cd Runa
 1. 拉起 `PostgreSQL 16`、`Redis 7`、`Apache Kafka 3.8 (KRaft)` 与 `MariaDB 11` 容器；
 2. 初始化 `backend/.venv` 并启动 `XXL-Job Admin` 调度服务（`:8080`，若遇到 Docker Hub 匿名镜像拉取限流则自动切换内置 MariaDB 驱动的 `infra/xxl-job/xxl_admin_lite.py` 协议兼容服务端）；
 3. 启动 `Runa FastAPI Agent Runtime`（`http://localhost:8000`）；
-4. 安装前端依赖并启动 `Runa Web OS & WeChat Companion`（`http://localhost:5173`）。
+4. 安装前端依赖并启动 `Runa Web OS & WeChat Companion`（`http://localhost:15173`）。
 
 ### 方式二：分步手动启动与开发调试
 
@@ -193,13 +193,13 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
-# Step 3: 新开终端启动 React + TypeScript + Vite 前端 (:5173)
+# Step 3: 新开终端启动 React + TypeScript + Vite 前端 (:15173)
 cd frontend
 npm install
-npm run dev -- --host 0.0.0.0 --port 5173
+npm run dev -- --host 0.0.0.0 --port 15173
 ```
 
-启动后访问 `http://localhost:5173`，可直接点击左侧**微信协同终端**顶部的 4 枚验收场景快捷芯片体验完整端到端闭环：
+启动后访问 `http://localhost:15173`，可直接点击左侧**微信协同终端**顶部的 4 枚验收场景快捷芯片体验完整端到端闭环：
 1. **① 杭州→成都周末双人游 · 4000 预算比价订票**：自动完成约束提取 → 跨 12306/携程/飞猪/美团同规格含税核验（`¥3,460.00 <= ¥4,000.00`）→ 弹出绑定参数哈希与倒计时的 Sentinel 审批卡 → 点击「批准下单」完成二次核价与幂等下单 → Independent Verifier 反查生成外部真实订单凭证卡 → 在任务视图一键**「沉淀为可复用 Skill」**；
 2. **② 外部网页抓取 & Prompt Injection 护盾测试**：自动拦截网页隐藏 HTML 注释与 CSS 恶意指令并写入脱敏审计日志；
 3. **③ 杭州飞成都 < ¥650 定时降价巡检**：自动注册 XXL-Job 定时巡检任务，可在第 5 视图点击「立即触发巡检」实时捕获低价并向微信推送预警；
