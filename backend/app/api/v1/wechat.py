@@ -33,6 +33,41 @@ from app.utils import new_id, now_cst, to_iso8601
 
 router = APIRouter(prefix="/wechat", tags=["WeChat & OpenClaw Gateway"])
 
+_WECHAT_ENUM_LABELS: dict[str, str] = {
+    "CTRIP": "携程旅行",
+    "FLIGGY": "飞猪旅行",
+    "MEITUAN": "美团酒店",
+    "QUNAR": "去哪儿网",
+    "WAITING_APPROVAL": "待本人审批",
+    "WAITING_HUMAN": "待人工接管",
+    "UNKNOWN_OUTCOME": "超时待对账",
+    "SUCCEEDED": "已完成",
+    "PARTIAL": "部分完成",
+    "FAILED": "执行失败",
+    "CANCELLED": "已取消",
+    "APPROVED": "已批准",
+    "REJECTED": "已驳回",
+    "VERIFIED": "已独立核验",
+    "CONFIRMED": "已确认锁单",
+}
+
+
+def _purify_wechat_reply_text(text: str) -> str:
+    import re
+
+    out = (
+        text.replace("Independent Verifier 独立核验", "独立结果核验")
+        .replace("Independent Verifier", "独立结果核验器")
+        .replace("Open-Meteo", "官方气象源")
+        .replace("Sentinel L3", "安全门禁三级")
+        .replace("Sentinel", "安全护盾")
+        .replace("版本化 Skill", "版本化技能")
+    )
+    for k, v in _WECHAT_ENUM_LABELS.items():
+        out = re.sub(rf"\b{re.escape(k)}\b", v, out)
+    return out
+
+
 _PAIRING_STATE: dict[str, Any] = {
     "gateway_provider": "openclaw-weixin-bridge",
     "plugin_version": "2.4.10",
@@ -263,7 +298,7 @@ async def openclaw_weixin_webhook(
                         .limit(1)
                     ).all()
                 )
-                reply_text = (
+                reply_text = _purify_wechat_reply_text(
                     recent_out[0].content
                     if recent_out
                     else f"已完成审批处理，当前任务状态：{res['task_status']}"
@@ -307,9 +342,11 @@ async def openclaw_weixin_webhook(
                     "deduplicated": False,
                     "task_id": waiting_task.id,
                     "task_status": t_summary["status"],
-                    "reply_text": recent_out[0].content
-                    if recent_out
-                    else "已完成人工协同恢复处理。",
+                    "reply_text": _purify_wechat_reply_text(
+                        recent_out[0].content
+                        if recent_out
+                        else "已完成人工协同恢复处理。"
+                    ),
                 }
 
     task, ack_msg, outbound_msgs = await create_and_run_task(
@@ -330,13 +367,15 @@ async def openclaw_weixin_webhook(
     reply_segments = [m.content.strip() for m in chosen_msgs if m.content and m.content.strip()]
     if task.status == "WAITING_APPROVAL":
         reply_segments.append(
-            "👉 请在微信直接回复「同意」批准锁单，或回复「拒绝」取消本次预订（您也可在 Runa Web 控制平面查看比价矩阵与审计详情）。"
+            "👉 请在微信直接回复「同意」批准锁单，或回复「拒绝」取消本次预订（您也可在 Runa 控制平面查看比价矩阵与审计详情）。"
         )
     elif task.status == "WAITING_HUMAN":
         reply_segments.append(
             "👉 您可以回复「恢复重试」继续执行，或回复「改用公开价继续」降级查询公开报价。"
         )
-    reply_text = "\n\n".join(reply_segments) if reply_segments else f"任务已受理：{task.title}"
+    reply_text = _purify_wechat_reply_text(
+        "\n\n".join(reply_segments) if reply_segments else f"任务已受理：{task.title}"
+    )
 
     return {
         "accepted": True,
