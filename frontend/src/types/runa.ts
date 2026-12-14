@@ -1,0 +1,378 @@
+export type TaskStatus =
+  | 'CREATED'
+  | 'PLANNING'
+  | 'EXECUTING'
+  | 'WAITING_APPROVAL'
+  | 'WAITING_HUMAN'
+  | 'VERIFYING'
+  | 'UNKNOWN_OUTCOME'
+  | 'RECONCILING'
+  | 'SUCCEEDED'
+  | 'PARTIAL'
+  | 'FAILED'
+  | 'CANCELLED'
+
+export type WorkspaceTab = 'tasks' | 'quotes' | 'sentinel' | 'nodes' | 'skills'
+
+export type GatewayMode = 'sandbox' | 'openclaw' | 'wecom'
+
+export type PlatformKey = '12306' | 'ctrip' | 'fliggy' | 'meituan'
+
+export interface TaskConstraints {
+  origin?: string
+  destination?: string
+  depart_window?: string
+  depart_date?: string
+  return_window?: string
+  return_date?: string
+  passenger_count?: number
+  budget_limit_cny?: number | string | null
+  preferences?: string[]
+  [key: string]: unknown
+}
+
+export interface TaskStep {
+  id: string
+  task_id?: string
+  step_index: number
+  step_key: string
+  name: string
+  stage: string
+  tool_name: string
+  executor_tier: string
+  risk_level: string
+  status: string
+  is_side_effect?: boolean
+  idempotency_key?: string | null
+  node_id?: string | null
+  depends_on_json?: string[]
+  input_payload?: Record<string, unknown>
+  output_payload?: Record<string, unknown>
+  evidence_json?: Record<string, unknown>
+  retry_count?: number
+  duration_ms?: number | null
+  error_detail?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  created_at?: string
+}
+
+export interface PriceQuote {
+  id: string
+  task_id?: string | null
+  step_id?: string | null
+  platform: string
+  source_url: string
+  access_tier: string
+  account_label?: string | null
+  observed_at: string
+  item_type: 'flight' | 'train' | 'hotel' | 'bundle' | 'other' | string
+  item_id: string
+  title: string
+  specification?: Record<string, unknown>
+  currency?: string
+  listed_price?: number | string | null
+  final_price?: number | string | null
+  taxes_and_fees?: number | string | null
+  availability?: string
+  remaining_stock?: number | null
+  discount_conditions?: string[]
+  cancellation_terms?: string | null
+  evidence_ref?: string
+  verification_status: 'verified' | 'stale' | 'unverified' | 'failed' | string
+  is_recommended?: boolean
+  created_at?: string
+}
+
+export interface QuoteComparisonGroup {
+  group_key: string
+  item_type: string
+  lowest_final_price?: number | string | null
+  recommended_quote_id?: string | null
+  quotes: PriceQuote[]
+}
+
+export interface QuotesBundle {
+  total: number
+  uncovered_sources: string[]
+  comparison_groups: QuoteComparisonGroup[]
+  quotes: PriceQuote[]
+}
+
+export interface Approval {
+  id: string
+  task_id: string
+  step_id?: string | null
+  action_type: string
+  risk_level?: string
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'CONSUMED' | 'INVALIDATED_PARAM_DRIFT' | string
+  summary_text: string
+  amount_cny: number | string
+  budget_limit_cny?: number | string | null
+  canonical_params_json?: Record<string, unknown>
+  params_hash: string
+  approval_nonce: string
+  one_time_token?: string | null
+  decision_by?: string | null
+  decision_channel?: string | null
+  decision_note?: string | null
+  expires_at: string
+  decided_at?: string | null
+  consumed_at?: string | null
+  created_at?: string
+}
+
+export interface ExternalOrder {
+  id: string
+  task_id: string
+  step_id?: string | null
+  approval_id?: string | null
+  quote_id?: string | null
+  idempotency_key: string
+  platform: string
+  item_type: string
+  item_summary: string
+  external_order_no?: string | null
+  status: string
+  payment_status: string
+  amount_cny: number | string
+  currency?: string
+  order_payload_json?: Record<string, unknown>
+  verification_evidence_json?: Record<string, unknown>
+  reconcile_attempts?: number
+  last_reconciled_at?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface AuditLogRecord {
+  id: string
+  trace_id?: string
+  task_id?: string | null
+  step_id?: string | null
+  actor: string
+  event_type: string
+  severity: 'INFO' | 'WARN' | 'HIGH' | 'CRITICAL' | string
+  target_resource?: string | null
+  decision: string
+  redacted_payload_json?: Record<string, unknown>
+  evidence_hash?: string | null
+  created_at: string
+}
+
+export interface TaskSummary {
+  id: string
+  title: string
+  raw_input: string
+  source_channel?: string
+  sender_id?: string
+  intent_type?: string
+  status: TaskStatus
+  priority?: string
+  constraints_json?: TaskConstraints
+  plan_json?: Record<string, unknown>
+  result_summary_json?: {
+    recommended_bundle?: string
+    uncovered_sources?: string[]
+    remediation_actions?: string[]
+    [key: string]: unknown
+  }
+  budget_limit_cny?: number | string | null
+  total_estimated_cny?: number | string | null
+  skill_id?: string | null
+  fault_injection?: string | null
+  error_code?: string | null
+  error_message?: string | null
+  version?: number
+  created_at: string
+  updated_at?: string
+  completed_at?: string | null
+}
+
+export interface TaskDetail extends TaskSummary {
+  steps: TaskStep[]
+  quotes: PriceQuote[]
+  approvals: Approval[]
+  external_orders: ExternalOrder[]
+  recent_audit_logs: AuditLogRecord[]
+}
+
+export interface ReconcileResponse {
+  task_id: string
+  previous_status: string
+  reconciled_status: string
+  duplicate_side_effects: number
+  reconciled_orders: ExternalOrder[]
+  summary: string
+}
+
+export interface ChatMessage {
+  id: string
+  conversation_id?: string
+  channel?: string
+  direction: 'INBOUND' | 'OUTBOUND' | string
+  sender_id?: string
+  msg_type: string
+  content: string
+  structured_card_json?: Record<string, unknown>
+  related_task_id?: string | null
+  related_approval_id?: string | null
+  external_msg_id?: string | null
+  created_at?: string
+}
+
+export interface WeChatPairingStatus {
+  gateway_provider: string
+  pairing_status: string
+  bound_account?: string | null
+  qr_session_id?: string | null
+  qr_code_url?: string | null
+  long_connection_alive?: boolean
+  last_heartbeat_at?: string | null
+}
+
+export interface DeviceNode {
+  id: string
+  name: string
+  node_type: 'BROWSER_PROFILE' | 'DESKTOP_MAC' | 'DESKTOP_WIN' | 'ANDROID_DEVICE' | 'WECHAT_GATEWAY' | string
+  platform_scopes: string[]
+  capabilities: string[]
+  session_status: 'AUTHORIZED' | 'EXPIRED' | 'SESSION_EXPIRED' | 'LOCKED_CAPTCHA' | 'REVOKED' | 'OFFLINE' | string
+  isolation_profile: string
+  account_hint?: string | null
+  last_heartbeat_at?: string | null
+  metadata_json?: Record<string, unknown>
+  created_at?: string
+  updated_at?: string
+}
+
+export interface SkillRecord {
+  id: string
+  slug: string
+  version: string
+  name: string
+  description: string
+  source_task_id?: string | null
+  status: string
+  input_schema_json?: Record<string, unknown>
+  required_permissions_json?: string[] | Record<string, unknown>
+  workflow_template_json?: unknown
+  success_count?: number
+  failure_count?: number
+  last_executed_at?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ScheduledMonitor {
+  id: string
+  name: string
+  monitor_type: string
+  cron_expr: string
+  xxl_job_id?: number | null
+  xxl_handler: string
+  target_criteria_json?: {
+    origin?: string
+    destination?: string
+    depart_date?: string
+    item_type?: string
+    threshold_cny?: number | string
+    passenger_count?: number
+    platforms?: string[]
+    [key: string]: unknown
+  }
+  notify_channel?: string
+  auto_create_approval?: boolean
+  status: 'ACTIVE' | 'PAUSED' | 'TRIGGERED' | 'EXPIRED' | string
+  last_run_at?: string | null
+  next_run_at?: string | null
+  last_observed_price_cny?: number | string | null
+  last_result_json?: Record<string, unknown>
+  run_count?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface MonitorTriggerResult {
+  monitor_id: string
+  triggered_at: string
+  observed_lowest_price_cny?: number | string | null
+  threshold_cny?: number | string | null
+  alert_triggered?: boolean
+  notified_wechat_msg_id?: string | null
+  quote_id?: string | null
+  message?: string
+}
+
+export interface InjectionScanResult {
+  is_malicious: boolean
+  decision: 'BLOCK' | 'ALLOW' | 'SAFE' | string
+  risk_score: number
+  matched_rules: string[]
+  sanitized_content: string
+  extracted_facts?: Record<string, unknown>
+  audit_log_id?: string | null
+}
+
+export interface ComponentHealth {
+  status?: string
+  engine?: string
+  mode?: string
+  primary?: string
+  fallback?: string
+  xxl_registered?: boolean
+  active_mode?: string
+  fallback_ready?: boolean
+  model?: string
+  latency_ms?: number
+  available?: boolean
+  [key: string]: unknown
+}
+
+export interface SystemHealth {
+  status: string
+  service?: string
+  version?: string
+  timestamp?: string
+  components?: {
+    database?: ComponentHealth
+    postgres?: ComponentHealth
+    redis?: ComponentHealth
+    kafka?: ComponentHealth
+    scheduler?: ComponentHealth
+    xxljob?: ComponentHealth
+    xxl_job?: ComponentHealth
+    planner?: ComponentHealth
+    llm?: ComponentHealth
+    playwright?: ComponentHealth
+    [key: string]: ComponentHealth | undefined
+  }
+}
+
+export interface SystemConfig {
+  planner_mode: string
+  effective_planner?: string
+  llm_base_url: string
+  llm_model: string
+  llm_api_key_configured: boolean
+  llm_api_key_masked?: string | null
+  default_budget_limit_cny?: number | string
+  approval_ttl_seconds?: number
+  sentinel_strict_mode?: boolean
+}
+
+export interface WsEventEnvelope {
+  event_id?: string
+  topic?: string
+  event_type: string
+  trace_id?: string
+  task_id?: string
+  timestamp?: string
+  payload?: Record<string, unknown>
+}
+
+export interface ToastMessage {
+  id: string
+  tone: 'success' | 'warn' | 'error'
+  text: string
+}

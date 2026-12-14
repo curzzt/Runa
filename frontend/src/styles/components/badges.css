@@ -1,0 +1,168 @@
+/* ==========================================================================
+   全局语义状态徽章视觉矩阵 (Unified Semantic Badge Tokens)
+   ========================================================================== */
+.semantic-badge {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+  border: 1px solid var(--stone-border);
+  background-color: var(--stone-100);
+  color: var(--stone-700);
+  flex-shrink: 0;
+}
+
+.semantic-badge--jade {
+  background-color: var(--jade-100);
+  color: var(--jade-700);
+  border-color: var(--jade-border);
+}
+
+.semantic-badge--amber {
+  background-color: var(--amber-100);
+  color: var(--amber-700);
+  border-color: var(--amber-border);
+}
+
+.semantic-badge--cobalt {
+  background-color: var(--cobalt-100);
+  color: var(--cobalt-700);
+  border-color: var(--cobalt-border);
+}
+
+.semantic-badge--cinnabar {
+  background-color: var(--cinnabar-100);
+  color: var(--cinnabar-700);
+  border-color: var(--cinnabar-border);
+}
+
+.semantic-badge--stone {
+  background-color: var(--stone-100);
+  color: var(--stone-700);
+  border-color: var(--stone-border);
+}
+
+.badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.badge-dot--jade {
+  background-color: var(--jade-600);
+}
+
+.badge-dot--amber {
+  background-color: var(--amber-600);
+  animation: subtlePulse 2s ease-in-out infinite;
+}
+
+.badge-dot--cobalt {
+  border: 1.5px solid var(--cobalt-600);
+  background-color: transparent;
+  animation: ringPulse 1.6s ease-in-out infinite;
+}
+
+.badge-dot--cinnabar {
+  background-color: var(--cinnabar-600);
+}
+
+.badge-dot--stone {
+  border: 1.5px solid var(--stone-700);
+  background-color: transparent;
+}
+
+@keyframes subtlePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+@keyframes ringPulse {
+  0%, 100% { transform: scale(0.92); opacity: 1; }
+  50% { transform: scale(1.16); opacity: 0.65; }
+}
+
+/* ==========================================================================
+   顶部基础设施实时状态指示胶囊 (Infra Telemetry Pills)
+   ========================================================================== */
+.telemetry-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-subtle);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+button.telemetry-pill:hover {
+  background-color: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.telemetry-pill-name {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.telemetry-pill-detail {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.hash-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+button.hash-chip:hover {
+  background-color: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.constraint-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.constraint-tag strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+}

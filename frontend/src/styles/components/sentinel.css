@@ -1,0 +1,218 @@
+/* ==========================================================================
+   视图三：Sentinel 交易审批中心、Prompt Injection 实时检测沙箱与脱敏审计流
+   ========================================================================== */
+.approval-queue-item {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.approval-queue-item:last-child {
+  border-bottom: none;
+}
+
+.approval-queue-item.is-pending {
+  border-left: 3px solid var(--amber-600);
+  background-color: #FFFDF9;
+}
+
+.approval-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+  min-width: 280px;
+}
+
+.approval-item-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.approval-hash-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.approval-item-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 200px;
+}
+
+.approval-action-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 交互式「间接 Prompt Injection 实时检测沙箱」左右双栏 */
+.injection-sandbox-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.injection-col-left {
+  padding: 16px;
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.injection-col-right {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background-color: #FCFBF9;
+}
+
+.preset-chips-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.preset-chip-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.preset-chip-btn:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.preset-chip-btn.is-active {
+  background-color: var(--ink-primary);
+  border-color: var(--ink-primary);
+  color: #FFFFFF;
+}
+
+.injection-textarea {
+  width: 100%;
+  min-height: 138px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+}
+
+.verdict-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.verdict-banner--blocked {
+  background-color: var(--cinnabar-100);
+  border: 1px solid var(--cinnabar-border);
+  border-left: 3px solid var(--cinnabar-600);
+  color: var(--cinnabar-700);
+}
+
+.verdict-banner--safe {
+  background-color: var(--jade-100);
+  border: 1px solid var(--jade-border);
+  border-left: 3px solid var(--jade-600);
+  color: var(--jade-700);
+}
+
+.matched-rules-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sanitized-output-box {
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+/* 脱敏审计日志流 */
+.audit-log-list {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.audit-log-row {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.audit-log-row:last-child {
+  border-bottom: none;
+}
+
+.audit-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.audit-redacted-json {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  background-color: var(--bg-surface-subtle);
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  word-break: break-all;
+}
+
+@media (max-width: 1024px) {
+  .injection-sandbox-split {
+    grid-template-columns: 1fr;
+  }
+  .injection-col-left {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .approval-item-right {
+    align-items: flex-start;
+  }
+}

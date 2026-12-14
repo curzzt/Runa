@@ -1,0 +1,618 @@
+/* ==========================================================================
+   左侧「微信协同终端」表面与交互卡片规范 (WeChat Companion & OpenClaw Gateway)
+   ========================================================================== */
+.wechat-header {
+  height: var(--os-topbar-height);
+  padding: 0 12px;
+  background-color: var(--wechat-chrome-bg);
+  border-bottom: 1px solid var(--wechat-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.wechat-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wechat-title-block {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.wechat-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #111111;
+  line-height: 1.25;
+}
+
+.wechat-gateway-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background-color: var(--wechat-green-soft);
+  border: 1px solid #BCE5CC;
+  color: #096E39;
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 100%;
+}
+
+.wechat-gateway-pill:hover {
+  background-color: #DAF3E4;
+  border-color: var(--wechat-green);
+}
+
+.wechat-gateway-pill.is-cobalt {
+  background-color: var(--cobalt-100);
+  border-color: var(--cobalt-border);
+  color: var(--cobalt-700);
+}
+
+.wechat-gateway-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--wechat-green);
+  flex-shrink: 0;
+}
+
+.wechat-gateway-pill.is-cobalt .wechat-gateway-dot {
+  background-color: var(--cobalt-600);
+}
+
+.wechat-collapse-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary);
+  background-color: transparent;
+  flex-shrink: 0;
+}
+
+.wechat-collapse-btn:hover {
+  background-color: #E6E6E6;
+  color: var(--ink-primary);
+}
+
+/* 折叠窄轨模式 (56px Narrow Rail) */
+.wechat-collapsed-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 14px;
+  height: 100%;
+  background-color: var(--wechat-chrome-bg);
+}
+
+.wechat-rail-badge {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background-color: #FFFFFF;
+  border: 1px solid var(--wechat-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--wechat-green);
+}
+
+.wechat-rail-count {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background-color: var(--amber-600);
+  color: #FFFFFF;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 快捷验收场景芯片栏 (Quick Scenario Strip) */
+.wechat-scenario-strip {
+  background-color: var(--wechat-strip-bg);
+  border-bottom: 1px solid var(--wechat-border);
+  padding: 8px 10px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.scenario-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  background-color: #FFFFFF;
+  border: 1px solid var(--wechat-border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.scenario-chip:hover:not(:disabled) {
+  border-color: var(--wechat-green);
+  transform: translateY(-0.5px);
+  box-shadow: 0 2px 5px rgba(7, 193, 96, 0.09);
+}
+
+.scenario-chip-label {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.scenario-chip-arrow {
+  color: var(--wechat-green);
+  flex-shrink: 0;
+}
+
+/* 微信对话消息流容器 */
+.wechat-message-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background-color: var(--wechat-bg);
+}
+
+@keyframes wxBubbleIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.wx-msg-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  animation: wxBubbleIn 180ms var(--ease-out-expo);
+}
+
+.wx-msg-row--user {
+  flex-direction: row-reverse;
+}
+
+.wx-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  user-select: none;
+}
+
+.wx-avatar--agent {
+  background-color: var(--ink-primary);
+  color: #F9F8F5;
+}
+
+.wx-avatar--user {
+  background-color: #2B7A4B;
+  color: #FFFFFF;
+}
+
+.wx-bubble-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: calc(100% - 44px);
+  min-width: 0;
+}
+
+.wx-msg-row--user .wx-bubble-col {
+  align-items: flex-end;
+}
+
+.wx-msg-meta {
+  font-size: 10.5px;
+  color: #7D828A;
+  padding: 0 2px;
+}
+
+/* 用户翠绿消息气泡 */
+.wx-bubble-user {
+  background-color: var(--wechat-bubble-user);
+  color: var(--wechat-bubble-user-ink);
+  border: 1px solid #82D958;
+  border-radius: var(--radius-md);
+  border-top-right-radius: 3px;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  word-break: break-word;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.03);
+}
+
+/* Runa 普通文本白底气泡 */
+.wx-bubble-agent {
+  background-color: var(--wechat-bubble-agent);
+  color: var(--ink-primary);
+  border: 1px solid var(--wechat-card-border);
+  border-radius: var(--radius-md);
+  border-top-left-radius: 3px;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  word-break: break-word;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+/* ==========================================================================
+   微信对话流内 5 类高密度原生结构化交互卡片 (绝无卡片套娃阴影)
+   ========================================================================== */
+.wx-structured-card {
+  background-color: #FFFFFF;
+  border: 1px solid var(--wechat-card-border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  width: 100%;
+  max-width: 344px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.wx-card-sentinel-approval,
+.wx-card-human-takeover {
+  border-top: 3px solid var(--amber-600);
+}
+
+.wx-card-verified-order {
+  border-top: 3px solid var(--jade-600);
+}
+
+.wx-card-sentinel-blocked {
+  border-top: 3px solid var(--cinnabar-600);
+}
+
+.wx-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wx-card-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wx-card-sentinel-approval .wx-card-kicker,
+.wx-card-human-takeover .wx-card-kicker {
+  color: var(--amber-700);
+}
+
+.wx-card-verified-order .wx-card-kicker {
+  color: var(--jade-700);
+}
+
+.wx-card-sentinel-blocked .wx-card-kicker {
+  color: var(--cinnabar-700);
+}
+
+.wx-card-constraints {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background-color: var(--bg-surface-subtle);
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  line-height: 1.45;
+}
+
+.wx-step-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wx-step-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.wx-step-item-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wx-step-icon--done {
+  color: var(--jade-600);
+  font-weight: 700;
+}
+
+.wx-step-icon--active {
+  color: var(--cobalt-600);
+}
+
+.wx-step-icon--blocked {
+  color: var(--amber-600);
+}
+
+.wx-step-icon--pending {
+  color: var(--ink-muted);
+}
+
+.wx-quote-price-hero {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background-color: var(--jade-100);
+  border-radius: var(--radius-sm);
+}
+
+.wx-quote-total {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--jade-700);
+}
+
+.wx-quote-saving {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--jade-700);
+}
+
+.wx-quote-mini-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wx-quote-mini-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  padding: 2px 0;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.wx-quote-mini-row:last-child {
+  border-bottom: none;
+}
+
+/* Sentinel 审批卡核心金额与进度条 */
+.wx-approval-amount-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wx-approval-amount {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.wx-countdown-pill {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background-color: var(--amber-100);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-700);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.wx-countdown-pill.is-urgent {
+  background-color: var(--cinnabar-100);
+  border-color: var(--cinnabar-border);
+  color: var(--cinnabar-700);
+}
+
+.wx-budget-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wx-budget-track {
+  width: 100%;
+  height: 5px;
+  background-color: var(--stone-100);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.wx-budget-fill {
+  height: 100%;
+  background-color: var(--jade-600);
+  border-radius: 999px;
+}
+
+.wx-budget-fill.is-over {
+  background-color: var(--cinnabar-600);
+}
+
+.wx-crypto-evidence {
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.wx-crypto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink-secondary);
+}
+
+.wx-crypto-key {
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+.wx-card-actions {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.wx-card-actions--stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wx-status-seal {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.wx-status-seal--approved {
+  background-color: var(--jade-100);
+  border: 1px solid var(--jade-border);
+  color: var(--jade-700);
+}
+
+.wx-status-seal--rejected {
+  background-color: var(--cinnabar-100);
+  border: 1px solid var(--cinnabar-border);
+  color: var(--cinnabar-700);
+}
+
+.wx-status-seal--expired {
+  background-color: var(--stone-100);
+  border: 1px solid var(--stone-border);
+  color: var(--stone-700);
+}
+
+.wx-card-footer-link {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cobalt-700);
+  text-align: left;
+}
+
+.wx-card-footer-link:hover {
+  color: var(--ink-primary);
+}
+
+/* 微信底部消息输入区 */
+.wechat-composer {
+  background-color: var(--wechat-chrome-bg);
+  border-top: 1px solid var(--wechat-border);
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.wechat-input {
+  flex: 1;
+  height: 36px;
+  min-height: 36px;
+  max-height: 92px;
+  resize: none;
+  background-color: #FFFFFF;
+  border: 1px solid #D4D4D4;
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: #111111;
+  overflow-y: auto;
+}
+
+.wechat-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.wechat-send-btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  background-color: var(--wechat-green);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.wechat-send-btn:hover:not(:disabled) {
+  background-color: var(--wechat-green-hover);
+}

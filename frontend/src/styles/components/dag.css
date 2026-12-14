@@ -1,0 +1,427 @@
+/* ==========================================================================
+   12 态持久化状态机进度轨、DAG 步骤链、实时事件流、执行节点网格与 Skill 列表
+   ========================================================================== */
+.task-selector-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.task-selector-select {
+  min-width: 280px;
+  max-width: 480px;
+  font-weight: 600;
+}
+
+.constraints-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+/* 12 态状态机进度轨 (#task-state-rail) */
+.state-rail-container {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.state-rail-primary {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(110px, 1fr));
+  gap: 8px;
+  overflow-x: auto;
+}
+
+.state-node {
+  position: relative;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.state-node-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+}
+
+.state-node-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.state-node.is-passed {
+  background-color: #F5FBF9;
+  border-color: var(--jade-border);
+}
+
+.state-node.is-passed .state-node-code,
+.state-node.is-passed .state-node-label {
+  color: var(--jade-700);
+}
+
+.state-node.is-current-cobalt {
+  background-color: var(--cobalt-100);
+  border-color: var(--cobalt-600);
+}
+
+.state-node.is-current-cobalt .state-node-code,
+.state-node.is-current-cobalt .state-node-label {
+  color: var(--cobalt-700);
+}
+
+.state-node.is-current-amber {
+  background-color: var(--amber-100);
+  border-color: var(--amber-600);
+}
+
+.state-node.is-current-amber .state-node-code,
+.state-node.is-current-amber .state-node-label {
+  color: var(--amber-700);
+}
+
+.state-node.is-current-jade {
+  background-color: var(--jade-100);
+  border-color: var(--jade-600);
+}
+
+.state-node.is-current-jade .state-node-code,
+.state-node.is-current-jade .state-node-label {
+  color: var(--jade-700);
+}
+
+/* 异常与人工协同旁路分支 */
+.state-rail-branches {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.branch-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--ink-tertiary);
+}
+
+.branch-pill.is-active-amber {
+  background-color: var(--amber-100);
+  border-color: var(--amber-600);
+  color: var(--amber-700);
+  font-weight: 600;
+}
+
+.branch-pill.is-active-cobalt {
+  background-color: var(--cobalt-100);
+  border-color: var(--cobalt-600);
+  color: var(--cobalt-700);
+  font-weight: 600;
+}
+
+.branch-pill.is-active-cinnabar {
+  background-color: var(--cinnabar-100);
+  border-color: var(--cinnabar-600);
+  color: var(--cinnabar-700);
+  font-weight: 600;
+}
+
+.reconcile-callout {
+  background-color: var(--cobalt-100);
+  border: 1px solid var(--cobalt-border);
+  border-left: 3px solid var(--cobalt-600);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* 双栏任务主体：DAG 步骤链 + 实时事件流 */
+.tasks-split-grid {
+  display: grid;
+  grid-template-columns: 1.65fr 1fr;
+  gap: 20px;
+  align-items: start;
+}
+
+.dag-step-row {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dag-step-row:last-child {
+  border-bottom: none;
+}
+
+.dag-step-row:hover {
+  background-color: #FCFBF9;
+}
+
+.dag-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dag-step-title-cluster {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dag-step-index {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.dag-step-meta-cluster {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dag-step-summary {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  padding-left: 30px;
+  line-height: 1.5;
+}
+
+.dag-step-evidence-bar {
+  padding-left: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 右栏实时事件流 */
+.event-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.filter-pill-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background-color: transparent;
+  border: 1px solid transparent;
+}
+
+.filter-pill-btn:hover {
+  background-color: var(--bg-surface-subtle);
+}
+
+.filter-pill-btn.is-active {
+  background-color: var(--ink-primary);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.event-stream-list {
+  max-height: 540px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.event-log-item {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.event-log-item:last-child {
+  border-bottom: none;
+}
+
+.event-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   视图四：浏览器隔离 Profile 列表与 2x2 执行节点网格
+   ========================================================================== */
+.profile-row {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.profile-row:last-child {
+  border-bottom: none;
+}
+
+.profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 240px;
+}
+
+.profile-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nodes-topology-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.node-card-inner {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.node-kv-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+
+.node-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.node-kv-label {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+.node-kv-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+/* ==========================================================================
+   视图五：Skill 资产库条目样式
+   ========================================================================== */
+.skill-row {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.skill-row:last-child {
+  border-bottom: none;
+}
+
+.skill-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 260px;
+}
+
+.skill-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skill-contract-line {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 5px 8px;
+}
+
+@media (max-width: 1100px) {
+  .tasks-split-grid,
+  .nodes-topology-grid {
+    grid-template-columns: 1fr;
+  }
+}

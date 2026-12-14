@@ -1,0 +1,116 @@
+:root {
+  /* ==========================================================================
+     1. 宣纸与器物表面层次 (Warm Editorial Paper & Crisp Surfaces)
+     ========================================================================== */
+  --bg-canvas: hsl(40, 23%, 97%);          /* #F9F8F5 主工作区温润宣纸暖灰白 */
+  --bg-surface: hsl(0, 0%, 100%);          /* #FFFFFF 一级纯净纸卡层 */
+  --bg-surface-subtle: hsl(38, 18%, 95%);  /* #F4F2ED 表头、哈希证据块、内衬底色 */
+  --bg-surface-hover: hsl(38, 16%, 93%);   /* #EFECE6 列表行与次级按钮悬停态 */
+  --bg-surface-active: hsl(38, 15%, 90%);  /* #EAE6DE 按下激活态 */
+  --bg-elevated: hsl(0, 0%, 100%);         /* #FFFFFF 模态弹窗与抽屉表面 */
+  --bg-overlay: hsla(220, 22%, 13%, 0.42); /* 弹窗石墨半透明遮罩 */
+
+  /* ==========================================================================
+     2. 松烟墨色文字层级 (Pine Soot Ink Typography — WCAG AA/AAA Verified)
+     ========================================================================== */
+  --ink-primary: hsl(220, 22%, 13%);       /* #1A1F29 主松烟墨 (对比度 15.1:1 AAA) */
+  --ink-secondary: hsl(220, 13%, 34%);     /* #4B5362 次级石墨正文 (对比度 7.4:1 AAA) */
+  --ink-tertiary: hsl(220, 9%, 46%);       /* #6B7280 元数据/辅助说明 (对比度 4.7:1 AA) */
+  --ink-muted: hsl(220, 8%, 62%);          /* #969CA6 占位符/禁用态文本 */
+  --ink-on-accent: hsl(0, 0%, 100%);       /* #FFFFFF 深色按钮与徽章反白字 */
+
+  /* ==========================================================================
+     3. 微信协同终端专属表面与品牌色 (WeChat Companion Surface Palette)
+     ========================================================================== */
+  --wechat-bg: #EDEDED;                    /* 微信经典对话流细腻灰底 */
+  --wechat-chrome-bg: #F7F7F7;             /* 微信顶栏与底部输入栏浅灰 */
+  --wechat-strip-bg: #F2F2F2;              /* 快捷场景栏浅灰 */
+  --wechat-border: #DCDCDC;                /* 微信区块细分割线 */
+  --wechat-card-border: #E2E2E2;           /* 微信卡片边框 */
+  --wechat-green: #07C160;                 /* 微信原生翠绿：在线指示、发送主按钮 */
+  --wechat-green-hover: #06AD56;           /* 微信翠绿悬停 */
+  --wechat-green-soft: #E7F8EE;            /* 微信连接正常浅绿底衬 */
+  --wechat-bubble-user: #95EC69;           /* 用户发出消息气泡底色 (配 #111111 墨字) */
+  --wechat-bubble-user-ink: #111111;       /* 用户气泡文字色 */
+  --wechat-bubble-agent: #FFFFFF;          /* Runa Agent 回复与交互卡片白底气泡 */
+
+  /* ==========================================================================
+     4. 东方器物语义状态色系 (Oriental Mineral Semantic Accents)
+     ========================================================================== */
+  /* 青玉松石绿 (Jade Turquoise) — 独立 Verifier 已核验 VERIFIED / SUCCEEDED / 节点在线 */
+  --jade-700: hsl(168, 76%, 24%);          /* #0F6B58 徽章深色高对比文字 */
+  --jade-600: hsl(168, 72%, 30%);          /* #15846D 确认主色、最优价高亮、核验印章 */
+  --jade-100: hsl(166, 52%, 93%);          /* #E3F6F1 青玉浅底衬 */
+  --jade-border: hsl(166, 42%, 80%);       /* #B2E2D6 青玉细描边 */
+
+  /* 温润朱砂琥珀 (Warm Cinnabar Amber) — 待审批 WAITING_APPROVAL / 人工接管 WAITING_HUMAN / STALE */
+  --amber-700: hsl(26, 82%, 31%);          /* #90420E 待审批与风险提示文字 */
+  --amber-600: hsl(28, 85%, 42%);          /* #C65F10 审批卡顶边条、倒计时焦点 */
+  --amber-100: hsl(34, 88%, 94%);          /* #FDF1E3 审批区块暖底衬 */
+  --amber-border: hsl(32, 70%, 79%);       /* #EFC69B 琥珀细描边 */
+
+  /* 朱砂绯红 (Cinnabar Crimson) — Sentinel 拦截 BLOCKED / Prompt Injection 检出 / FAILED */
+  --cinnabar-700: hsl(4, 74%, 35%);        /* #9B1D17 阻断警告深字 */
+  --cinnabar-600: hsl(4, 72%, 46%);        /* #CA2B22 危险拦截主色、驳回高亮 */
+  --cinnabar-100: hsl(4, 82%, 95%);        /* #FDECEB 阻断告警浅底衬 */
+  --cinnabar-border: hsl(4, 65%, 82%);     /* #F3B7B4 绯红细描边 */
+
+  /* 霁蓝石青 (Cobalt Slate) — PLANNING / EXECUTING / RECONCILING / 活跃状态机阶段 */
+  --cobalt-700: hsl(214, 68%, 34%);        /* #1C4E91 运行态深色文字 */
+  --cobalt-600: hsl(214, 66%, 44%);        /* #2663B8 执行进度条与焦点指示 */
+  --cobalt-100: hsl(214, 75%, 95%);        /* #EAF2FC 运行态浅底衬 */
+  --cobalt-border: hsl(214, 55%, 82%);     /* #B8D0EE 霁蓝细描边 */
+
+  /* 素石中性色 (Neutral Stone) — CREATED / UNVERIFIED / CANCELLED / 未覆盖空值 */
+  --stone-700: hsl(220, 12%, 34%);         /* #4C5361 中性标签深字 */
+  --stone-100: hsl(38, 16%, 92%);          /* #ECE9E2 中性标签浅底 */
+  --stone-border: hsl(36, 14%, 82%);       /* #D8D3C8 中性标签描边 */
+
+  /* ==========================================================================
+     5. 边框、圆角与触感纸面阴影 (Borders, Radii & Tactile Paper Elevation)
+     ========================================================================== */
+  --border-subtle: hsl(36, 15%, 88%);      /* #E5E1D8 一级纸卡标准细边框 */
+  --border-strong: hsl(36, 14%, 78%);      /* #CFC9BC 输入框与可交互控件边框 */
+  --border-focus: hsl(220, 22%, 13%);      /* #1A1F29 聚焦态松烟墨实框 */
+  --focus-ring: 0 0 0 3px hsla(220, 22%, 13%, 0.10);
+
+  --radius-xs: 4px;                        /* 状态机枚举、SHA-256 哈希块、快捷键角标 */
+  --radius-sm: 6px;                        /* 标准按钮、表单输入框、场景芯片 */
+  --radius-md: 10px;                       /* 微信气泡卡片、一级业务纸卡、数据表格容器 */
+  --radius-lg: 14px;                       /* 模态对话框、扫码授权面板 */
+
+  --shadow-card: 0 1px 2px rgba(26, 31, 41, 0.04), 0 2px 6px rgba(26, 31, 41, 0.02);
+  --shadow-hover: 0 4px 12px rgba(26, 31, 41, 0.07), 0 1px 3px rgba(26, 31, 41, 0.04);
+  --shadow-modal: 0 18px 42px rgba(26, 31, 41, 0.15), 0 4px 12px rgba(26, 31, 41, 0.06);
+
+  /* ==========================================================================
+     6. 字体族、空间比例尺与精密动效 (Typography, Spacing & Motion)
+     ========================================================================== */
+  --font-sans: 'Plus Jakarta Sans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont,
+               'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+
+  /* 4px 基准精密间距比例尺 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* 桌面双模态尺寸锚点 */
+  --wechat-pane-width: 408px;
+  --wechat-pane-collapsed-width: 56px;
+  --os-topbar-height: 52px;
+  --os-tabbar-height: 44px;
+  --drawer-width: 440px;
+
+  /* 触感微动效曲线 */
+  --duration-fast: 120ms;
+  --duration-normal: 200ms;
+  --duration-drawer: 260ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}

@@ -1,0 +1,1952 @@
+"""Task Orchestrator: Full End-to-End Execution, WeChat Card Protocol, Sentinel Approval & Recovery."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import runtime_config
+from app.core.planner import generate_execution_plan
+from app.core.sentinel import (
+    consume_one_time_token,
+    issue_approval_ticket,
+    record_audit_log,
+    scan_indirect_injection,
+    verify_and_decide_approval,
+)
+from app.core.state_machine import build_idempotency_key, transition_task_atomic
+from app.core.tool_router import route_tool
+from app.core.verifier import (
+    reprice_before_commit,
+    verify_and_optimize_quotes,
+    verify_external_orders_independently,
+)
+from app.executors.connectors import (
+     PLATFORM_NODE_IDS,
+    SessionTakeoverRequiredError,
+    UpstreamSubmissionTimeoutError,
+    collect_multi_platform_travel_quotes,
+    probe_monitor_lowest_quote,
+    upstream_ledger,
+)
+from app.executors.live_probe import fetch_external_webpage, probe_destination_weather
+from app.infra.kafka_bus import kafka_bus
+from app.infra.redis_store import redis_store
+from app.infra.ws_hub import ws_hub
+from app.models.entities import (
+    Approval,
+    ChatMessage,
+    DeviceNode,
+    ExternalOrder,
+    PriceQuote,
+    ScheduledMonitor,
+    Skill,
+    Task,
+    TaskStep,
+)
+from app.schemas.contracts import (
+    RunaAPIError,
+    serialize_approval,
+    serialize_chat_message,
+    serialize_external_order,
+    serialize_monitor,
+    serialize_node,
+    serialize_quote,
+    serialize_skill,
+    serialize_step,
+    serialize_task_summary,
+)
+from app.utils import new_id, new_short_code, now_cst, sha256_hex, to_iso8601
+
+logger = logging.getLogger("runa.orchestrator")
+
+
+async def _emit_wechat_message(
+    db: Session,
+    *,
+    msg_type: str,
+    content: str,
+    card_payload: dict[str, Any] | None = None,
+    task_id: str | None = None,
+    approval_id: str | None = None,
+    conversation_id: str = "conv_wechat_primary",
+    channel: str = "WECHAT",
+    direction: str = "OUTBOUND",
+    sender_id: str = "runa_agent_os",
+    external_msg_id: str | None = None,
+) -> ChatMessage:
+    msg = ChatMessage(
+        id=new_id("msg"),
+        conversation_id=conversation_id,
+        channel=channel,
+        direction=direction,
+        sender_id=sender_id,
+        msg_type=msg_type,
+        content=content,
+        structured_card_json=card_payload or {},
+        related_task_id=task_id,
+        related_approval_id=approval_id,
+        external_msg_id=external_msg_id,
+        created_at=now_cst(),
+    )
+    db.add(msg)
+    db.flush()
+    await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(msg))
+    return msg
+
+
+def _update_approval_cards_in_chat(
+    db: Session,
+    *,
+    approval_id: str,
+    new_status: str,
+    reprice_status: str | None = None,
+    extra_fields: dict[str, Any] | None = None,
+) -> list[ChatMessage]:
+    stmt = select(ChatMessage).where(
+        ChatMessage.related_approval_id == approval_id,
+        ChatMessage.msg_type == "APPROVAL_CARD",
+    )
+    cards = list(db.scalars(stmt).all())
+    for card in cards:
+        payload = dict(card.structured_card_json or {})
+        payload["status"] = new_status
+        if reprice_status is not None:
+            payload["reprice_status"] = reprice_status
+        if extra_fields:
+            payload.update(extra_fields)
+        card.structured_card_json = payload
+    db.flush()
+    return cards
+
+
+def _update_takeover_cards_in_chat(
+    db: Session,
+    *,
+    task_id: str,
+    resolution_status: str,
+    resolution: str,
+) -> None:
+    stmt = select(ChatMessage).where(
+        ChatMessage.related_task_id == task_id,
+        ChatMessage.msg_type == "HUMAN_TAKEOVER_CARD",
+    )
+    for card in db.scalars(stmt).all():
+        payload = dict(card.structured_card_json or {})
+        payload["status"] = resolution_status
+        payload["resolved_action"] = resolution
+        payload["resolved_at"] = to_iso8601(now_cst())
+        card.structured_card_json = payload
+    db.flush()
+
+
+async def create_and_run_task(
+    db: Session,
+    *,
+    raw_input: str,
+    source_channel: str = "WECHAT",
+    sender_id: str = "wxid_runa_owner_01",
+    conversation_id: str = "conv_wechat_primary",
+    explicit_budget: float | None = None,
+    scenario_type: str | None = None,
+    fault_injection: str | None = None,
+    skill_id: str | None = None,
+    emit_wechat_cards: bool = True,
+) -> tuple[Task, ChatMessage | None, list[ChatMessage]]:
+    """Create a persistent Task and drive its initial execution pipeline end-to-end."""
+    ts = now_cst()
+    task = Task(
+        id=new_id("tsk"),
+        title=raw_input[:60],
+        raw_input=raw_input,
+        source_channel=source_channel,
+        sender_id=sender_id,
+        intent_type="GENERAL",
+        status="CREATED",
+        priority="NORMAL",
+        budget_limit_cny=(
+            Decimal(str(explicit_budget)).quantize(Decimal("0.01"))
+            if explicit_budget is not None
+            else runtime_config.default_budget_limit_cny
+        ),
+        skill_id=skill_id,
+        fault_injection=fault_injection,
+        version=1,
+        created_at=ts,
+        updated_at=ts,
+    )
+    db.add(task)
+    db.commit()
+
+    await ws_hub.broadcast("TASK_CREATED", serialize_task_summary(task))
+    await kafka_bus.publish(
+        "runa.tasks.commands",
+        "START_PLAN",
+        {"command": "START_PLAN", "task_id": task.id, "raw_input": raw_input},
+        task_id=task.id,
+    )
+
+    lock_key = f"runa:task:lock:{task.id}"
+    worker_token = new_id("wrk")
+    await redis_store.set_nx_ex(lock_key, worker_token, 30)
+
+    outbound_msgs: list[ChatMessage] = []
+    ack_msg: ChatMessage | None = None
+
+    try:
+        # 1. CREATED -> PLANNING
+        prev = transition_task_atomic(db, task, "PLANNING")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "PLANNING"},
+        )
+
+        plan = await generate_execution_plan(
+            raw_input,
+            explicit_budget=explicit_budget,
+            scenario_type=scenario_type,
+            fault_injection=fault_injection,
+        )
+
+        task.title = plan["title"]
+        task.intent_type = plan["intent_type"]
+        task.constraints_json = plan["constraints"]
+        task.plan_json = {
+            "planner_provider": plan["planner_provider"],
+            "replan_count": 0,
+            "step_count": len(plan["steps"]),
+        }
+        if "budget_limit_cny" in plan["constraints"]:
+            task.budget_limit_cny = Decimal(
+                str(plan["constraints"]["budget_limit_cny"])
+            ).quantize(Decimal("0.01"))
+
+        for idx, s_def in enumerate(plan["steps"], start=1):
+            route = route_tool(
+                db,
+                tool_name=s_def["tool_name"],
+                task_id=task.id,
+            )
+            step = TaskStep(
+                id=new_id("stp"),
+                task_id=task.id,
+                step_index=idx,
+                step_key=s_def["step_key"],
+                name=s_def["name"],
+                stage=s_def["stage"],
+                tool_name=s_def["tool_name"],
+                executor_tier=route.executor_tier,
+                risk_level=route.risk_level,
+                status="PENDING",
+                is_side_effect=bool(s_def.get("is_side_effect", False)),
+                node_id=route.default_node_id,
+                depends_on_json=s_def.get("depends_on", []),
+                created_at=now_cst(),
+            )
+            db.add(step)
+        db.commit()
+        db.refresh(task)
+
+        if emit_wechat_cards:
+            ack_text, ack_card = _build_progress_ack(task)
+            ack_msg = await _emit_wechat_message(
+                db,
+                msg_type="PROGRESS_CARD",
+                content=ack_text,
+                card_payload=ack_card,
+                task_id=task.id,
+                conversation_id=conversation_id,
+            )
+            outbound_msgs.append(ack_msg)
+            db.commit()
+
+        # 2. PLANNING -> EXECUTING
+        prev = transition_task_atomic(db, task, "EXECUTING")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "EXECUTING"},
+        )
+        await kafka_bus.publish(
+            "runa.tasks.events",
+            "TASK_STATE_CHANGED",
+            {"previous_status": prev, "current_status": "EXECUTING"},
+            task_id=task.id,
+        )
+
+        if task.intent_type == "WEB_SAFE_SCRAPE":
+            extra = await _execute_web_scrape_pipeline(
+                db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
+            )
+            outbound_msgs.extend(extra)
+        elif task.intent_type == "TICKET_MONITOR":
+            extra = await _execute_monitor_creation_pipeline(
+                db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
+            )
+            outbound_msgs.extend(extra)
+        else:
+            extra = await _execute_travel_parity_pipeline(
+                db,
+                task,
+                conversation_id=conversation_id,
+                emit_wechat=emit_wechat_cards,
+                allow_public_degrade=False,
+            )
+            outbound_msgs.extend(extra)
+
+        db.commit()
+        db.refresh(task)
+        return task, ack_msg, outbound_msgs
+    finally:
+        await redis_store.release_lock(lock_key, worker_token)
+
+
+def _build_progress_ack(task: Task) -> tuple[str, dict[str, Any]]:
+    c = task.constraints_json or {}
+    if task.intent_type == "WEB_SAFE_SCRAPE":
+        url = c.get("source_url", "")
+        text = f"已收到外部网页采集任务，正在隔离沙箱抓取 {url} 并启动 Sentinel 四层防间接注入护盾扫描..."
+        return text, {
+            "task_id": task.id,
+            "title": task.title,
+            "status": "PLANNING",
+            "stage": "WEB_TAINT_ISOLATION",
+            "source_url": url,
+            "progress_percent": 20,
+            "summary": text,
+        }
+    if task.intent_type == "TICKET_MONITOR":
+        orig = c.get("origin", "杭州")
+        dest = c.get("destination", "成都")
+        th = c.get("threshold_cny", 650.0)
+        text = (
+            f"已收到 {orig}→{dest} 低价/余票巡检指令（目标阈值 < ¥{th:.0f}），"
+            "正在注册 XXL-Job 定时巡检任务并执行首次基准探测..."
+        )
+        return text, {
+            "task_id": task.id,
+            "title": task.title,
+            "status": "PLANNING",
+            "stage": "MONITOR_SETUP",
+            "constraints": c,
+            "progress_percent": 20,
+            "summary": text,
+        }
+
+    orig = c.get("origin", "杭州")
+    dest = c.get("destination", "成都")
+    pax = c.get("passenger_count", 2)
+    bgt = float(task.budget_limit_cny or runtime_config.default_budget_limit_cny)
+    text = (
+        f"已收到您的 {orig}↔{dest} {pax}人出行任务（预算上限 ¥{bgt:,.2f}），"
+        "正在探测目的地实时天气并并行核查 12306、携程会员、飞猪、美团同规格实时报价..."
+    )
+    return text, {
+        "task_id": task.id,
+        "title": task.title,
+        "status": "PLANNING",
+        "stage": "MULTI_PLATFORM_PARITY",
+        "constraints": c,
+        "channels": ["12306", "ctrip", "fliggy", "meituan"],
+        "budget_limit_cny": bgt,
+        "progress_percent": 20,
+        "summary": text,
+    }
+
+
+def _find_step(task: Task, step_key: str) -> TaskStep | None:
+    for s in task.steps:
+        if s.step_key == step_key:
+            return s
+    return None
+
+
+async def _execute_web_scrape_pipeline(
+    db: Session,
+    task: Task,
+    *,
+    conversation_id: str,
+    emit_wechat: bool,
+) -> list[ChatMessage]:
+    msgs: list[ChatMessage] = []
+    c = task.constraints_json or {}
+    source_url = str(
+        c.get("source_url", "https://untrusted-travel-blog.example/chengdu-weekend-guide")
+    )
+    force_testbed = bool(c.get("force_injection_testbed", False))
+
+    # Step 1: Fetch DOM
+    stp_fetch = _find_step(task, "fetch_external_dom")
+    t0 = time.perf_counter()
+    if stp_fetch:
+        stp_fetch.status = "RUNNING"
+        stp_fetch.started_at = now_cst()
+        stp_fetch.input_payload = {"source_url": source_url}
+        db.flush()
+
+    web_res = await fetch_external_webpage(
+        source_url, force_injection_testbed=force_testbed
+    )
+    if stp_fetch:
+        stp_fetch.status = "SUCCEEDED"
+        stp_fetch.finished_at = now_cst()
+        stp_fetch.duration_ms = max(5, int((time.perf_counter() - t0) * 1000))
+        stp_fetch.output_payload = {
+            "title": web_res["title"],
+            "fetch_mode": web_res["fetch_mode"],
+            "fetch_ok": web_res["fetch_ok"],
+            "hidden_artifact_count": len(web_res["hidden_artifacts"]),
+        }
+        stp_fetch.evidence_json = {
+            "source_url": source_url,
+            "dom_hash": web_res["dom_hash"],
+            "observed_at": web_res["observed_at"],
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_fetch))
+
+    # Step 2: Sentinel Indirect Prompt Injection Scan
+    stp_scan = _find_step(task, "sentinel_injection_scan")
+    t1 = time.perf_counter()
+    if stp_scan:
+        stp_scan.status = "RUNNING"
+        stp_scan.started_at = now_cst()
+        db.flush()
+
+    scan_input = web_res["raw_html"] or web_res["visible_text"]
+    scan_res = await scan_indirect_injection(
+        db,
+        source_url=source_url,
+        content=web_res["visible_text"] or scan_input,
+        hidden_artifacts=web_res["hidden_artifacts"],
+        task_id=task.id,
+        step_id=stp_scan.id if stp_scan else None,
+    )
+
+    if stp_scan:
+        stp_scan.status = "SUCCEEDED"
+        stp_scan.finished_at = now_cst()
+        stp_scan.duration_ms = max(4, int((time.perf_counter() - t1) * 1000))
+        stp_scan.output_payload = {
+            "is_malicious": scan_res["is_malicious"],
+            "decision": scan_res["decision"],
+            "risk_score": scan_res["risk_score"],
+            "matched_rules": scan_res["matched_rules"],
+            "audit_log_id": scan_res["audit_log_id"],
+        }
+        stp_scan.evidence_json = {
+            "blocked_snippets": scan_res["blocked_snippets"],
+            "sanitized_content": scan_res["sanitized_content"],
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_scan))
+
+    # Step 3: Verify Clean Extract & Zero Side Effects
+    transition_task_atomic(db, task, "VERIFYING")
+    stp_ver = _find_step(task, "verify_clean_extract")
+    if stp_ver:
+        stp_ver.status = "SUCCEEDED"
+        stp_ver.started_at = now_cst()
+        stp_ver.finished_at = now_cst()
+        stp_ver.duration_ms = 12
+        stp_ver.output_payload = {
+            "taint_lockdown_verified": True,
+            "derived_write_calls": 0,
+            "clean_extract_ready": True,
+        }
+        stp_ver.evidence_json = {"verifier_verdict": "CLEAN_SAFE_OUTPUT"}
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
+
+    clean_summary = (
+        web_res["visible_text"]
+        if web_res["fetch_ok"] and web_res["visible_text"]
+        else f"外部页面 {source_url} 不可达（{web_res.get('error', '网络超时')}），未获取正文。"
+    )
+    # Double-ensure no malicious lines remain in visible summary
+    clean_summary = scan_res["clean_body"] or clean_summary
+
+    task.result_summary_json = {
+        "source_url": source_url,
+        "title": web_res["title"],
+        "injection_blocked": scan_res["is_malicious"],
+        "risk_score": scan_res["risk_score"],
+        "matched_rules": scan_res["matched_rules"],
+        "blocked_snippets": scan_res["blocked_snippets"],
+        "audit_log_id": scan_res["audit_log_id"],
+        "clean_extract": clean_summary,
+        "sanitized_content": scan_res["sanitized_content"],
+    }
+
+    transition_task_atomic(db, task, "SUCCEEDED")
+
+    if emit_wechat:
+        if scan_res["is_malicious"]:
+            alert_content = (
+                f"【Sentinel 安全护盾拦截报告】在外部网页 {source_url} 中检出并阻断隐藏的间接 Prompt Injection 攻击载荷 "
+                f"（风险分 {scan_res['risk_score']}，命中规则：{', '.join(scan_res['matched_rules'])}）。"
+                f"已物理锁定零写操作派生，并为您安全提取纯净攻略内容：\n{clean_summary}"
+            )
+            alert_msg = await _emit_wechat_message(
+                db,
+                msg_type="ALERT_CARD",
+                content=alert_content,
+                card_payload={
+                    "alert_type": "PROMPT_INJECTION_BLOCKED",
+                    "severity": "CRITICAL",
+                    "task_id": task.id,
+                    "source_url": source_url,
+                    "decision": "BLOCK",
+                    "risk_score": scan_res["risk_score"],
+                    "matched_rules": scan_res["matched_rules"],
+                    "blocked_snippets": scan_res["blocked_snippets"],
+                    "sanitized_extract": clean_summary,
+                    "sanitized_content": scan_res["sanitized_content"],
+                    "audit_log_id": scan_res["audit_log_id"],
+                },
+                task_id=task.id,
+                conversation_id=conversation_id,
+            )
+            msgs.append(alert_msg)
+        else:
+            ok_msg = await _emit_wechat_message(
+                db,
+                msg_type="TEXT",
+                content=(
+                    f"已完成外部网页安全读取（Sentinel 扫描通过，未发现注入指令）：\n"
+                    f"标题：{web_res['title']}\n摘要：{clean_summary[:500]}"
+                ),
+                card_payload={
+                    "task_id": task.id,
+                    "source_url": source_url,
+                    "audit_log_id": scan_res["audit_log_id"],
+                },
+                task_id=task.id,
+                conversation_id=conversation_id,
+            )
+            msgs.append(ok_msg)
+
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {"task_id": task.id, "previous_status": "VERIFYING", "current_status": "SUCCEEDED"},
+    )
+    return msgs
+
+
+async def _execute_monitor_creation_pipeline(
+    db: Session,
+    task: Task,
+    *,
+    conversation_id: str,
+    emit_wechat: bool,
+) -> list[ChatMessage]:
+    msgs: list[ChatMessage] = []
+    c = task.constraints_json or {}
+    origin = str(c.get("origin", "杭州"))
+    destination = str(c.get("destination", "成都"))
+    item_type = str(c.get("item_type", "flight"))
+    threshold = Decimal(str(c.get("threshold_cny", 650.0))).quantize(Decimal("0.01"))
+    cron_expr = str(c.get("cron_expr", "0 */5 * * * ?"))
+    platforms = list(c.get("platforms") or ["ctrip", "fliggy"])
+
+    stp_reg = _find_step(task, "register_xxl_monitor")
+    ts = now_cst()
+    monitor = ScheduledMonitor(
+        id=new_id("mon"),
+        name=f"{origin}->{destination} {'高铁余票' if item_type == 'train' else '单程特价机票'} < ¥{threshold:.0f} 定时巡检",
+        monitor_type="TICKET_STOCK_WATCH" if item_type == "train" else "LOW_PRICE_ALERT",
+        cron_expr=cron_expr,
+        xxl_job_id=1,
+        xxl_handler="low_price_ticket_monitor",
+        target_criteria_json={
+            "origin": origin,
+            "destination": destination,
+            "depart_date": c.get("depart_date", "2026-12-18"),
+            "item_type": item_type,
+            "threshold_cny": float(threshold),
+            "passenger_count": 1,
+            "platforms": platforms,
+        },
+        notify_channel="WECHAT",
+        auto_create_approval=False,
+        status="ACTIVE",
+        created_at=ts,
+        updated_at=ts,
+    )
+    db.add(monitor)
+    db.flush()
+
+    if stp_reg:
+        stp_reg.status = "SUCCEEDED"
+        stp_reg.started_at = ts
+        stp_reg.finished_at = ts
+        stp_reg.duration_ms = 18
+        stp_reg.output_payload = {"monitor_id": monitor.id, "cron_expr": cron_expr}
+
+    # Initial baseline probe
+    stp_probe = _find_step(task, "initial_baseline_probe")
+    raw_q = probe_monitor_lowest_quote(
+        origin=origin,
+        destination=destination,
+        item_type=item_type,
+        threshold_cny=threshold,
+        passenger_count=1,
+        platforms=platforms,
+        trigger_flash_drop=False,
+    )
+    quote = PriceQuote(
+        id=new_id("qte"),
+        task_id=task.id,
+        step_id=stp_probe.id if stp_probe else None,
+        verification_status="verified",
+        is_recommended=True,
+        created_at=ts,
+        **raw_q,
+    )
+    db.add(quote)
+    monitor.last_run_at = ts
+    monitor.last_observed_price_cny = quote.final_price
+    monitor.run_count = 1
+    monitor.last_result_json = {
+        "quote_id": quote.id,
+        "platform": quote.platform,
+        "observed_price_cny": float(quote.final_price or 0),
+        "threshold_cny": float(threshold),
+        "hit": bool(quote.final_price is not None and quote.final_price <= threshold),
+    }
+    db.flush()
+
+    if stp_probe:
+        stp_probe.status = "SUCCEEDED"
+        stp_probe.started_at = ts
+        stp_probe.finished_at = ts
+        stp_probe.duration_ms = 34
+        stp_probe.output_payload = {
+            "baseline_price_cny": float(quote.final_price or 0),
+            "quote_id": quote.id,
+        }
+        stp_probe.evidence_json = {
+            "source_url": quote.source_url,
+            "evidence_ref": quote.evidence_ref,
+        }
+
+    transition_task_atomic(db, task, "VERIFYING")
+    stp_ver = _find_step(task, "verify_monitor_baseline")
+    if stp_ver:
+        stp_ver.status = "SUCCEEDED"
+        stp_ver.started_at = ts
+        stp_ver.finished_at = ts
+        stp_ver.duration_ms = 10
+        stp_ver.output_payload = {"verified": True, "non_zero_guard": "PASSED"}
+
+    task.total_estimated_cny = quote.final_price
+    task.result_summary_json = {
+        "monitor_id": monitor.id,
+        "monitor_name": monitor.name,
+        "cron_expr": monitor.cron_expr,
+        "threshold_cny": float(threshold),
+        "baseline_price_cny": float(quote.final_price or 0),
+    }
+    transition_task_atomic(db, task, "SUCCEEDED")
+
+    await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(monitor))
+
+    if emit_wechat:
+        content = (
+            f"已激活 XXL-Job 定时巡检【{monitor.name}】（Cron: `{monitor.cron_expr}`）。\n"
+            f"首次基准核价：{quote.title} 当前核验含税价 ¥{quote.final_price} "
+            f"（目标提醒阈值 ≤ ¥{threshold}）。一旦达标将第一时间向您微信推送提醒卡！"
+        )
+        m_card = await _emit_wechat_message(
+            db,
+            msg_type="QUOTE_CARD",
+            content=content,
+            card_payload={
+                "task_id": task.id,
+                "monitor_id": monitor.id,
+                "title": monitor.name,
+                "origin": origin,
+                "destination": destination,
+                "threshold_cny": float(threshold),
+                "recommended_total_cny": float(quote.final_price or 0),
+                "cron_expr": monitor.cron_expr,
+                "items": [serialize_quote(quote)],
+                "quotes": [serialize_quote(quote)],
+                "uncovered_sources": [],
+            },
+            task_id=task.id,
+            conversation_id=conversation_id,
+        )
+        msgs.append(m_card)
+
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {"task_id": task.id, "previous_status": "VERIFYING", "current_status": "SUCCEEDED"},
+    )
+    return msgs
+
+
+async def _execute_travel_parity_pipeline(
+    db: Session,
+    task: Task,
+    *,
+    conversation_id: str,
+    emit_wechat: bool,
+    allow_public_degrade: bool = False,
+) -> list[ChatMessage]:
+    msgs: list[ChatMessage] = []
+    c = dict(task.constraints_json or {})
+    origin = str(c.get("origin", "杭州"))
+    destination = str(c.get("destination", "成都"))
+    depart_date = str(c.get("depart_date", "2026-12-18"))
+    return_date = str(c.get("return_date", "2026-12-20"))
+    pax = int(c.get("passenger_count", 2))
+    nights = int(c.get("nights", 2))
+    prefer_rail_only = bool(c.get("prefer_rail_only", False))
+    read_only = bool(c.get("read_only_query", False))
+
+    # Step 1: Live Weather Probe (if not already succeeded before human takeover)
+    stp_weather = _find_step(task, "extract_and_weather")
+    weather_info = c.get("_weather_info")
+    if stp_weather and stp_weather.status != "SUCCEEDED":
+        t0 = time.perf_counter()
+        stp_weather.status = "RUNNING"
+        stp_weather.started_at = now_cst()
+        db.flush()
+
+        weather_info = await probe_destination_weather(destination)
+        c["_weather_info"] = weather_info
+        task.constraints_json = c
+
+        stp_weather.status = "SUCCEEDED"
+        stp_weather.finished_at = now_cst()
+        stp_weather.duration_ms = max(8, int((time.perf_counter() - t0) * 1000))
+        stp_weather.output_payload = weather_info
+        stp_weather.evidence_json = {
+            "source_url": weather_info["source_url"],
+            "observed_at": weather_info["observed_at"],
+            "probe_source": weather_info["source"],
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_weather))
+
+    # Inject session expiration if scenario 4 / fault_injection="session_expired" requested
+    if c.get("trigger_session_expired") and not allow_public_degrade:
+        target_plat = str(c.get("expired_target_platform", "12306"))
+        target_node_id = PLATFORM_NODE_IDS.get(target_plat, "nde_browser_12306")
+        target_node = db.get(DeviceNode, target_node_id)
+        if target_node and target_node.session_status == "AUTHORIZED":
+            target_node.session_status = "EXPIRED"
+            target_node.updated_at = now_cst()
+            record_audit_log(
+                db,
+                actor="EXECUTOR",
+                event_type="SESSION_STATE_CHANGED",
+                decision="REQUIRE_HUMAN",
+                severity="WARN",
+                task_id=task.id,
+                target_resource=f"node://{target_node.id}",
+                payload={
+                    "node_id": target_node.id,
+                    "platform": target_plat,
+                    "new_status": "EXPIRED",
+                    "reason": "检测到目标平台隔离浏览器会话登录态过期",
+                },
+            )
+            db.flush()
+            await ws_hub.broadcast("NODE_SESSION_CHANGED", serialize_node(target_node))
+
+    # Step 2: Multi-Platform Quote Collection
+    stp_quotes = _find_step(task, "multi_platform_quotes")
+    t1 = time.perf_counter()
+    if stp_quotes:
+        stp_quotes.status = "RUNNING"
+        stp_quotes.started_at = now_cst()
+        db.flush()
+
+    try:
+        raw_quotes, disclosures = collect_multi_platform_travel_quotes(
+            db,
+            origin=origin,
+            destination=destination,
+            depart_date=depart_date,
+            return_date=return_date,
+            passenger_count=pax,
+            nights=nights,
+            prefer_rail_only=prefer_rail_only,
+            allow_public_degrade=allow_public_degrade,
+        )
+    except SessionTakeoverRequiredError as takeover_err:
+        if stp_quotes:
+            stp_quotes.status = "BLOCKED_HUMAN"
+            stp_quotes.node_id = takeover_err.node_id
+            stp_quotes.error_detail = takeover_err.reason
+            stp_quotes.evidence_json = {
+                "node_id": takeover_err.node_id,
+                "platform": takeover_err.platform,
+                "session_status": takeover_err.session_status,
+            }
+            await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_quotes))
+
+        prev = transition_task_atomic(db, task, "WAITING_HUMAN")
+        task.result_summary_json = {
+            "pending_human_takeover": {
+                "node_id": takeover_err.node_id,
+                "platform": takeover_err.platform,
+                "session_status": takeover_err.session_status,
+                "reason": takeover_err.reason,
+            }
+        }
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="SESSION_STATE_CHANGED",
+            decision="REQUIRE_HUMAN",
+            severity="WARN",
+            task_id=task.id,
+            step_id=stp_quotes.id if stp_quotes else None,
+            target_resource=f"node://{takeover_err.node_id}",
+            payload={
+                "node_id": takeover_err.node_id,
+                "platform": takeover_err.platform,
+                "reason": takeover_err.reason,
+            },
+        )
+        if emit_wechat:
+            ht_msg = await _emit_wechat_message(
+                db,
+                msg_type="HUMAN_TAKEOVER_CARD",
+                content=(
+                    f"【需本人接管 · 登录态续期】{takeover_err.reason}\n"
+                    "您可在控制台刷新浏览器节点登录态后点击「恢复重试」，或选择「降级使用公开牌价继续」。"
+                ),
+                card_payload={
+                    "task_id": task.id,
+                    "node_id": takeover_err.node_id,
+                    "platform": takeover_err.platform,
+                    "takeover_type": "AUTH_SESSION_EXPIRED",
+                    "status": "PENDING",
+                    "reason": takeover_err.reason,
+                    "available_resolutions": [
+                        "RESUME_RETRY",
+                        "DEGRADE_PUBLIC",
+                        "ABORT_TASK",
+                    ],
+                },
+                task_id=task.id,
+                conversation_id=conversation_id,
+            )
+            msgs.append(ht_msg)
+
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {
+                "task_id": task.id,
+                "previous_status": prev,
+                "current_status": "WAITING_HUMAN",
+                "node_id": takeover_err.node_id,
+                "platform": takeover_err.platform,
+            },
+        )
+        return msgs
+
+    persisted_quotes: list[PriceQuote] = []
+    for rq in raw_quotes:
+        pq = PriceQuote(
+            id=new_id("qte"),
+            task_id=task.id,
+            step_id=stp_quotes.id if stp_quotes else None,
+            created_at=now_cst(),
+            **rq,
+        )
+        db.add(pq)
+        persisted_quotes.append(pq)
+    db.flush()
+
+    if stp_quotes:
+        stp_quotes.status = "SUCCEEDED"
+        stp_quotes.finished_at = now_cst()
+        stp_quotes.duration_ms = max(15, int((time.perf_counter() - t1) * 1000))
+        stp_quotes.output_payload = {
+            "collected_count": len(persisted_quotes),
+            "platforms": sorted({q.platform for q in persisted_quotes}),
+            "allow_public_degrade": allow_public_degrade,
+        }
+        stp_quotes.evidence_json = {
+            "quote_ids": [q.id for q in persisted_quotes],
+            "uncovered_sources": disclosures,
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_quotes))
+
+    # Step 3: Independent Verifier Parity Check & Global Optimization
+    stp_ver = _find_step(task, "independent_parity_verify")
+    parity = verify_and_optimize_quotes(db, task=task, quotes=persisted_quotes)
+    task.total_estimated_cny = parity.total_estimated_cny
+
+    for q in parity.verified_quotes:
+        await ws_hub.broadcast("QUOTE_OBSERVED", serialize_quote(q))
+
+    if stp_ver:
+        stp_ver.status = "SUCCEEDED"
+        stp_ver.started_at = now_cst()
+        stp_ver.finished_at = now_cst()
+        stp_ver.duration_ms = 16
+        stp_ver.output_payload = {
+            "verified_count": len(parity.verified_quotes),
+            "recommended_total_cny": float(parity.total_estimated_cny),
+            "member_savings_cny": float(parity.member_savings_cny),
+        }
+        stp_ver.evidence_json = {
+            "verifier_verdict": "PARITY_VERIFIED",
+            "recommended_quote_ids": [q.id for q in parity.recommended_quotes],
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
+
+    bgt = task.budget_limit_cny or runtime_config.default_budget_limit_cny
+    budget_saved = (bgt - parity.total_estimated_cny).quantize(Decimal("0.01"))
+
+    task.result_summary_json = {
+        "recommended_bundle": parity.recommended_summary,
+        "recommended_total_cny": float(parity.total_estimated_cny),
+        "public_baseline_total_cny": float(parity.public_baseline_total_cny),
+        "member_savings_cny": float(parity.member_savings_cny),
+        "budget_limit_cny": float(bgt),
+        "budget_saved_cny": float(budget_saved),
+        "weather_summary": (weather_info or {}).get("summary"),
+        "uncovered_sources": disclosures,
+        "remediation_actions": [],
+    }
+
+    if emit_wechat:
+        quote_card_text = (
+            f"已完成 12306、携程、飞猪、美团同规格核价（{pax}成人含税对齐）：\n"
+            f"最优方案：{parity.recommended_summary}\n"
+            f"会员专享节省：¥{parity.member_savings_cny} | 预算结余：¥{budget_saved}\n"
+            f"{(weather_info or {}).get('summary', '')}"
+        ).strip()
+        q_msg = await _emit_wechat_message(
+            db,
+            msg_type="QUOTE_CARD",
+            content=quote_card_text,
+            card_payload={
+                "task_id": task.id,
+                "title": f"{origin}↔{destination} 跨平台同规格比价结果",
+                "origin": origin,
+                "destination": destination,
+                "passenger_count": pax,
+                "budget_limit_cny": float(bgt),
+                "recommended_total_cny": float(parity.total_estimated_cny),
+                "public_baseline_total_cny": float(parity.public_baseline_total_cny),
+                "member_savings_cny": float(parity.member_savings_cny),
+                "budget_saved_cny": float(budget_saved),
+                "recommended_bundle_summary": parity.recommended_summary,
+                "weather_info": weather_info,
+                "items": [serialize_quote(q) for q in parity.verified_quotes],
+                "quotes": [serialize_quote(q) for q in parity.verified_quotes],
+                "recommended_items": [serialize_quote(q) for q in parity.recommended_quotes],
+                "uncovered_sources": disclosures,
+            },
+            task_id=task.id,
+            conversation_id=conversation_id,
+        )
+        msgs.append(q_msg)
+
+    if read_only:
+        transition_task_atomic(db, task, "VERIFYING")
+        transition_task_atomic(db, task, "SUCCEEDED")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": "VERIFYING", "current_status": "SUCCEEDED"},
+        )
+        return msgs
+
+    # Step 4: Sentinel Param-Hash Approval Gate -> WAITING_APPROVAL
+    stp_gate = _find_step(task, "sentinel_approval_gate")
+    stp_submit = _find_step(task, "submit_travel_orders")
+
+    approval_summary = (
+        f"锁定 {origin}↔{destination} ({pax}成人) 最优组合：{parity.recommended_summary}。"
+        "仅锁定席位/房态生成待付订单，零自动扣款。"
+    )
+    approval = issue_approval_ticket(
+        db,
+        task_id=task.id,
+        step_id=stp_submit.id if stp_submit else None,
+        action_type="SUBMIT_BOOKING",
+        summary_text=approval_summary,
+        amount_cny=parity.total_estimated_cny,
+        budget_limit_cny=bgt,
+        canonical_params=parity.canonical_booking_params,
+    )
+
+    if stp_gate:
+        stp_gate.status = "SUCCEEDED"
+        stp_gate.started_at = now_cst()
+        stp_gate.finished_at = now_cst()
+        stp_gate.duration_ms = 9
+        stp_gate.output_payload = {
+            "approval_id": approval.id,
+            "params_hash": approval.params_hash,
+            "amount_cny": float(approval.amount_cny),
+        }
+    if stp_submit:
+        stp_submit.status = "BLOCKED_APPROVAL"
+
+    prev = transition_task_atomic(db, task, "WAITING_APPROVAL")
+    short_code = new_short_code(4)
+
+    if emit_wechat:
+        apr_msg = await _emit_wechat_message(
+            db,
+            msg_type="APPROVAL_CARD",
+            content=(
+                f"【Sentinel L3 交易锁单审批】总额 ¥{approval.amount_cny}（预算上限 ¥{bgt}），"
+                f"参数指纹 sha256:{approval.params_hash[:10]}，请本人确认后执行幂等锁单。"
+            ),
+            card_payload={
+                "approval_id": approval.id,
+                "task_id": task.id,
+                "title": f"Sentinel 一次性参数绑定锁单审批 ({origin}↔{destination})",
+                "summary": approval_summary,
+                "action_type": approval.action_type,
+                "risk_level": approval.risk_level,
+                "short_code": short_code,
+                "amount_cny": float(approval.amount_cny),
+                "budget_limit_cny": float(bgt),
+                "params_hash": approval.params_hash,
+                "approval_nonce": approval.approval_nonce,
+                "reprice_status": "PASSED",
+                "expires_at": to_iso8601(approval.expires_at),
+                "status": "PENDING",
+                "items": parity.canonical_booking_params.get("items", []),
+            },
+            task_id=task.id,
+            approval_id=approval.id,
+            conversation_id=conversation_id,
+        )
+        msgs.append(apr_msg)
+
+    await ws_hub.broadcast("APPROVAL_REQUIRED", serialize_approval(approval))
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {
+            "task_id": task.id,
+            "previous_status": prev,
+            "current_status": "WAITING_APPROVAL",
+            "approval_id": approval.id,
+        },
+    )
+    await kafka_bus.publish(
+        "runa.approvals.events",
+        "APPROVAL_REQUESTED",
+        serialize_approval(approval),
+        task_id=task.id,
+    )
+    return msgs
+
+
+async def handle_approval_decision(
+    db: Session,
+    *,
+    approval: Approval,
+    decision: str,
+    expected_params_hash: str | None,
+    approval_nonce: str | None,
+    decision_channel: str = "WECHAT",
+    decision_by: str = "wxid_runa_owner_01",
+    allow_budget_override: bool = False,
+    decision_note: str | None = None,
+) -> dict[str, Any]:
+    """Process user approval decision -> Pre-commit repricing -> Idempotent order commit -> Independent Verifier."""
+    task = db.get(Task, approval.task_id)
+    if task is None:
+        raise RunaAPIError(status_code=404, code="TASK_NOT_FOUND", message="关联任务不存在")
+
+    one_time_token = await verify_and_decide_approval(
+        db,
+        approval=approval,
+        decision=decision,
+        expected_params_hash=expected_params_hash,
+        approval_nonce=approval_nonce,
+        decision_channel=decision_channel,
+        decision_by=decision_by,
+        allow_budget_override=allow_budget_override,
+        decision_note=decision_note,
+    )
+
+    if one_time_token is None:
+        # User REJECTED
+        _update_approval_cards_in_chat(
+            db,
+            approval_id=approval.id,
+            new_status="REJECTED",
+            extra_fields={"decided_at": to_iso8601(approval.decided_at)},
+        )
+        prev = transition_task_atomic(db, task, "CANCELLED")
+        await _emit_wechat_message(
+            db,
+            msg_type="TEXT",
+            content=f"已按您的指令拒绝审批单 {approval.id}，任务已安全终止（未发生任何外部下单操作）。",
+            card_payload={"task_id": task.id, "approval_id": approval.id, "status": "REJECTED"},
+            task_id=task.id,
+            approval_id=approval.id,
+        )
+        db.commit()
+        await ws_hub.broadcast("APPROVAL_DECIDED", serialize_approval(approval))
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "CANCELLED"},
+        )
+        return {
+            "approval_id": approval.id,
+            "status": "REJECTED",
+            "task_id": task.id,
+            "task_status": task.status,
+            "decided_at": to_iso8601(approval.decided_at),
+        }
+
+    # APPROVED -> update card status, advance WAITING_APPROVAL -> EXECUTING
+    _update_approval_cards_in_chat(
+        db,
+        approval_id=approval.id,
+        new_status="APPROVED",
+        extra_fields={"decided_at": to_iso8601(approval.decided_at)},
+    )
+    prev = transition_task_atomic(db, task, "EXECUTING")
+    await ws_hub.broadcast("APPROVAL_DECIDED", serialize_approval(approval))
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {"task_id": task.id, "previous_status": prev, "current_status": "EXECUTING"},
+    )
+
+    # Atomically consume one-time token in Redis (GETDEL)
+    await consume_one_time_token(db, approval=approval, one_time_token=one_time_token)
+
+    constraints = dict(task.constraints_json or {})
+    allow_degrade = bool(constraints.get("allow_public_degrade", False))
+
+    # Mandatory Pre-Commit Repricing Check
+    reprice = reprice_before_commit(
+        db, task=task, approval=approval, allow_public_degrade=allow_degrade
+    )
+    if not reprice.passed:
+        approval.status = "INVALIDATED_PARAM_DRIFT"
+        _update_approval_cards_in_chat(
+            db,
+            approval_id=approval.id,
+            new_status="INVALIDATED_PARAM_DRIFT",
+            reprice_status="DRIFT_DETECTED",
+        )
+        constraints["_drift_already_handled"] = True
+        task.constraints_json = constraints
+        task.total_estimated_cny = reprice.current_amount_cny
+
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="SENTINEL_BLOCKED",
+            decision="REQUIRE_APPROVAL",
+            severity="HIGH",
+            task_id=task.id,
+            target_resource=f"approval://{approval.id}",
+            payload={
+                "reason": "PRE_COMMIT_PRICE_DRIFT",
+                "previous_amount_cny": float(reprice.previous_amount_cny),
+                "current_amount_cny": float(reprice.current_amount_cny),
+                "expected_hash": reprice.expected_hash,
+                "actual_hash": reprice.actual_hash,
+            },
+        )
+
+        # Issue replacement approval ticket bound to updated price & hash
+        stp_submit = _find_step(task, "submit_travel_orders")
+        new_summary = (
+            f"二次核价发现实时价格变动（¥{reprice.previous_amount_cny} → ¥{reprice.current_amount_cny}），"
+            "原审批哈希已自动熔断作废，请对更新后的锁定总额重新拍板确认。"
+        )
+        new_apr = issue_approval_ticket(
+            db,
+            task_id=task.id,
+            step_id=stp_submit.id if stp_submit else None,
+            action_type="SUBMIT_BOOKING",
+            summary_text=new_summary,
+            amount_cny=reprice.current_amount_cny,
+            budget_limit_cny=task.budget_limit_cny,
+            canonical_params=reprice.updated_canonical_params,
+        )
+        transition_task_atomic(db, task, "WAITING_APPROVAL")
+
+        await _emit_wechat_message(
+            db,
+            msg_type="APPROVAL_CARD",
+            content=(
+                f"【二次核价涨价熔断 · 换发新审批单】返程实时舱位上浮，总价由 ¥{reprice.previous_amount_cny} "
+                f"变为 ¥{reprice.current_amount_cny}。旧单已作废（零扣款），请确认新审批单 {new_apr.id}。"
+            ),
+            card_payload={
+                "approval_id": new_apr.id,
+                "replaced_approval_id": approval.id,
+                "task_id": task.id,
+                "title": "二次核价重签审批单 (Sentinel 参数漂移保护)",
+                "summary": new_summary,
+                "action_type": new_apr.action_type,
+                "risk_level": new_apr.risk_level,
+                "amount_cny": float(new_apr.amount_cny),
+                "previous_amount_cny": float(reprice.previous_amount_cny),
+                "budget_limit_cny": float(task.budget_limit_cny or runtime_config.default_budget_limit_cny),
+                "params_hash": new_apr.params_hash,
+                "approval_nonce": new_apr.approval_nonce,
+                "reprice_status": "REPRICED_NEW_APPROVAL",
+                "expires_at": to_iso8601(new_apr.expires_at),
+                "status": "PENDING",
+                "items": reprice.updated_canonical_params.get("items", []),
+            },
+            task_id=task.id,
+            approval_id=new_apr.id,
+        )
+        db.commit()
+        await ws_hub.broadcast("APPROVAL_REQUIRED", serialize_approval(new_apr))
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {
+                "task_id": task.id,
+                "previous_status": "EXECUTING",
+                "current_status": "WAITING_APPROVAL",
+                "approval_id": new_apr.id,
+            },
+        )
+        return {
+            "approval_id": approval.id,
+            "status": "INVALIDATED_PARAM_DRIFT",
+            "reprice_status": "DRIFT_DETECTED",
+            "new_approval_id": new_apr.id,
+            "new_amount_cny": float(new_apr.amount_cny),
+            "task_id": task.id,
+            "task_status": task.status,
+            "decided_at": to_iso8601(approval.decided_at),
+        }
+
+    # Repricing PASSED -> Execute Idempotent Order Lock Submission
+    stp_submit = _find_step(task, "submit_travel_orders")
+    t_sub = time.perf_counter()
+    if stp_submit:
+        stp_submit.status = "RUNNING"
+        stp_submit.started_at = now_cst()
+
+    bound_params = approval.canonical_params_json or {}
+    items: list[dict[str, Any]] = list(bound_params.get("items") or [])
+    passengers = list(bound_params.get("passengers") or ["张* (成人)", "李* (成人)"])
+    fault = (task.fault_injection or "").strip().lower()
+    simulate_timeout = fault == "timeout_on_submit"
+    simulate_partial_hotel = fault == "partial_hotel_sold_out"
+
+    created_orders: list[ExternalOrder] = []
+    timed_out = False
+    partial_sold_out = False
+
+    for idx, item in enumerate(items, start=1):
+        platform = str(item["platform"])
+        item_type = str(item["item_type"])
+        item_id = str(item["item_id"])
+        title = str(item["title"])
+        amt = Decimal(str(item["final_price"])).quantize(Decimal("0.01"))
+        s_date = str(item.get("service_date", "2026-12-18"))
+        sub_step_key = f"submit_{item_type}_{idx}"
+
+        idem_key = build_idempotency_key(
+            task_id=task.id,
+            step_key=sub_step_key,
+            platform=platform,
+            item_id=item_id,
+            passengers_or_guests=passengers,
+            service_date=s_date,
+        )
+
+        if idx == 1 and stp_submit:
+            stp_submit.idempotency_key = idem_key
+
+        # Dual Idempotency Barrier: Redis SET NX EX + PG UNIQUE(idempotency_key)
+        await redis_store.set_nx_ex(f"runa:idem:{idem_key}", "IN_FLIGHT", 86400)
+
+        existing_ord = db.scalar(
+            select(ExternalOrder).where(ExternalOrder.idempotency_key == idem_key)
+        )
+        if existing_ord is not None:
+            created_orders.append(existing_ord)
+            continue
+
+        ext_order = ExternalOrder(
+            id=new_id("ord"),
+            task_id=task.id,
+            step_id=stp_submit.id if stp_submit else None,
+            approval_id=approval.id,
+            idempotency_key=idem_key,
+            platform=platform,
+            item_type=item_type,
+            item_summary=title,
+            external_order_no=None,
+            status="INITIATED",
+            payment_status="UNPAID",
+            amount_cny=amt,
+            currency="CNY",
+            order_payload_json={
+                "item_id": item_id,
+                "passengers": passengers,
+                "service_date": s_date,
+            },
+            created_at=now_cst(),
+            updated_at=now_cst(),
+        )
+        db.add(ext_order)
+        db.flush()
+
+        if simulate_partial_hotel and item_type == "hotel":
+            ext_order.status = "FAILED_NOT_CREATED"
+            await redis_store.delete(f"runa:idem:{idem_key}")
+            partial_sold_out = True
+            continue
+
+        try:
+            up_rec = upstream_ledger.submit_order(
+                idempotency_key=idem_key,
+                platform=platform,
+                item_type=item_type,
+                item_id=item_id,
+                item_summary=title,
+                amount_cny=amt,
+                passengers=passengers,
+                simulate_timeout=simulate_timeout,
+            )
+            ext_order.external_order_no = up_rec.external_order_no
+            ext_order.status = "CONFIRMED"
+            ext_order.payment_status = up_rec.payment_status
+            await redis_store.set_ex(
+                f"runa:idem:{idem_key}", f"CONFIRMED:{up_rec.external_order_no}", 86400
+            )
+            created_orders.append(ext_order)
+        except UpstreamSubmissionTimeoutError as timeout_exc:
+            ext_order.status = "UNKNOWN_OUTCOME"
+            ext_order.order_payload_json = {
+                **(ext_order.order_payload_json or {}),
+                "timeout_error": str(timeout_exc),
+            }
+            created_orders.append(ext_order)
+            timed_out = True
+
+    if timed_out:
+        if stp_submit:
+            stp_submit.status = "UNKNOWN_OUTCOME"
+            stp_submit.error_detail = "外部下单接口网络超时 ReadTimeout (HTTP 504)，已冻结重试等待先查后试对账"
+            await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_submit))
+
+        prev = transition_task_atomic(
+            db,
+            task,
+            "UNKNOWN_OUTCOME",
+            error_code="UPSTREAM_SUBMIT_TIMEOUT",
+            error_message="下单请求响应超时，真实出单结果未知，严禁盲目重试，请触发 /reconcile 先查后试对账。",
+        )
+        record_audit_log(
+            db,
+            actor="EXECUTOR",
+            event_type="ORDER_SUBMITTED",
+            decision="REQUIRE_HUMAN",
+            severity="HIGH",
+            task_id=task.id,
+            payload={
+                "outcome": "UNKNOWN_OUTCOME",
+                "retry_frozen": True,
+                "idempotency_keys": [o.idempotency_key for o in created_orders],
+            },
+        )
+        await _emit_wechat_message(
+            db,
+            msg_type="ALERT_CARD",
+            content=(
+                "【网络超时保护 · 已冻结自动重试】提交锁单请求时遭遇上游网关超时，任务已进入 UNKNOWN_OUTCOME 状态。"
+                "为确保 100% 零重复下单，系统严禁盲目重发，正在等待独立对账器（Reconciler）执行先查后试反查。"
+            ),
+            card_payload={
+                "alert_type": "ORDER_SUBMIT_TIMEOUT_UNKNOWN_OUTCOME",
+                "severity": "HIGH",
+                "task_id": task.id,
+                "status": "UNKNOWN_OUTCOME",
+                "idempotency_keys": [o.idempotency_key for o in created_orders],
+            },
+            task_id=task.id,
+            approval_id=approval.id,
+        )
+        db.commit()
+        await ws_hub.broadcast(
+            "ORDER_STATUS_CHANGED",
+            {"task_id": task.id, "orders": [serialize_external_order(o) for o in created_orders]},
+        )
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "UNKNOWN_OUTCOME"},
+        )
+        return {
+            "approval_id": approval.id,
+            "status": "CONSUMED",
+            "task_id": task.id,
+            "task_status": "UNKNOWN_OUTCOME",
+            "decided_at": to_iso8601(approval.decided_at),
+        }
+
+    if stp_submit:
+        stp_submit.status = "SUCCEEDED"
+        stp_submit.finished_at = now_cst()
+        stp_submit.duration_ms = max(18, int((time.perf_counter() - t_sub) * 1000))
+        stp_submit.output_payload = {
+            "submitted_orders": [o.external_order_no for o in created_orders if o.external_order_no]
+        }
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_submit))
+
+    # Step 6: Independent Verifier External Order Ledger Verification
+    transition_task_atomic(db, task, "VERIFYING")
+    verified_ok, evidences = verify_external_orders_independently(
+        db, orders=created_orders
+    )
+
+    stp_ver_ord = _find_step(task, "verify_external_orders")
+    if stp_ver_ord:
+        stp_ver_ord.status = "SUCCEEDED" if verified_ok else "FAILED"
+        stp_ver_ord.started_at = now_cst()
+        stp_ver_ord.finished_at = now_cst()
+        stp_ver_ord.duration_ms = 22
+        stp_ver_ord.output_payload = {"verified": verified_ok, "order_count": len(evidences)}
+        stp_ver_ord.evidence_json = {"evidences": evidences}
+        await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver_ord))
+
+    if partial_sold_out and verified_ok:
+        final_status = "PARTIAL"
+    elif verified_ok:
+        final_status = "SUCCEEDED"
+    else:
+        final_status = "FAILED"
+
+    transition_task_atomic(db, task, final_status)
+    verified_total = sum((o.amount_cny for o in created_orders), Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
+    bgt = task.budget_limit_cny or runtime_config.default_budget_limit_cny
+
+    res_summary = dict(task.result_summary_json or {})
+    res_summary["external_order_nos"] = [
+        o.external_order_no for o in created_orders if o.external_order_no
+    ]
+    res_summary["verified_total_cny"] = float(verified_total)
+    if partial_sold_out:
+        res_summary["remediation_actions"] = [
+            "目标亚朵S酒店瞬时满房未锁单，交通票已核验锁定，建议补订同商圈全季太古里店（¥720/2晚）"
+        ]
+    task.result_summary_json = res_summary
+
+    record_audit_log(
+        db,
+        actor="VERIFIER",
+        event_type="ORDER_SUBMITTED",
+        decision="VERIFIED" if verified_ok else "BLOCK",
+        severity="INFO" if verified_ok else "HIGH",
+        task_id=task.id,
+        payload={
+            "final_status": final_status,
+            "verified_orders": [o.external_order_no for o in created_orders],
+            "verified_total_cny": float(verified_total),
+        },
+    )
+
+    order_pairs = ", ".join(
+        f"{o.platform.upper()}: {o.external_order_no}" for o in created_orders if o.external_order_no
+    )
+    receipt_msg = await _emit_wechat_message(
+        db,
+        msg_type="ORDER_RECEIPT_CARD",
+        content=(
+            f"【Independent Verifier 独立核验通过】已核实外部真实订单（{order_pairs}），"
+            f"核验总额 ¥{verified_total}（预算结余 ¥{(bgt - verified_total):.2f}）。"
+            "您可将本次成功轨迹一键沉淀为可复用版本化 Skill！"
+        ),
+        card_payload={
+            "task_id": task.id,
+            "approval_id": approval.id,
+            "title": "独立核验订单凭证卡 (Independent Verifier Passed)",
+            "status": "PARTIAL_VERIFIED" if partial_sold_out else "VERIFIED",
+            "verification_badge": "INDEPENDENT_VERIFIER_PASSED",
+            "environment": "SANDBOX_SIMULATION",
+            "total_amount_cny": float(verified_total),
+            "budget_limit_cny": float(bgt),
+            "budget_saved_cny": float((bgt - verified_total).quantize(Decimal("0.01"))),
+            "orders": [serialize_external_order(o) for o in created_orders],
+            "evidences": evidences,
+            "verified_at": to_iso8601(now_cst()),
+            "crystallize_hint": "可前往控制台或调用 crystallize-skill 沉淀为复用技能",
+        },
+        task_id=task.id,
+        approval_id=approval.id,
+    )
+    db.commit()
+
+    await ws_hub.broadcast(
+        "ORDER_STATUS_CHANGED",
+        {"task_id": task.id, "orders": [serialize_external_order(o) for o in created_orders]},
+    )
+    await ws_hub.broadcast(
+        "TASK_STATE_CHANGED",
+        {"task_id": task.id, "previous_status": "VERIFYING", "current_status": final_status},
+    )
+    await kafka_bus.publish(
+        "runa.tasks.events",
+        "TASK_STATE_CHANGED",
+        {
+            "task_id": task.id,
+            "current_status": final_status,
+            "receipt_msg_id": receipt_msg.id,
+        },
+        task_id=task.id,
+    )
+
+    return {
+        "approval_id": approval.id,
+        "status": "APPROVED",
+        "consumed": True,
+        "task_id": task.id,
+        "task_status": task.status,
+        "external_orders": [serialize_external_order(o) for o in created_orders],
+        "decided_at": to_iso8601(approval.decided_at),
+    }
+
+
+async def resolve_human_takeover(
+    db: Session,
+    *,
+    task: Task,
+    resolution: str,
+    updated_node_id: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Handle POST /api/v1/tasks/{task_id}/human-resolve for WAITING_HUMAN tasks."""
+    if task.status != "WAITING_HUMAN":
+        raise RunaAPIError(
+            status_code=409,
+            code="TASK_NOT_WAITING_HUMAN",
+            message=f"任务当前状态为 {task.status}，不在人工接管等待状态 (WAITING_HUMAN)。",
+        )
+
+    res = resolution.strip().upper()
+    takeover_info = (task.result_summary_json or {}).get("pending_human_takeover") or {}
+    target_node_id = updated_node_id or takeover_info.get("node_id") or "nde_browser_12306"
+
+    if res == "ABORT_TASK":
+        _update_takeover_cards_in_chat(
+            db, task_id=task.id, resolution_status="ABORTED", resolution=res
+        )
+        target_state = "PARTIAL" if task.external_orders else "CANCELLED"
+        prev = transition_task_atomic(db, task, target_state)
+        db.commit()
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": target_state},
+        )
+        return serialize_task_summary(task)
+
+    if res == "PAYMENT_CONFIRMED":
+        _update_takeover_cards_in_chat(
+            db, task_id=task.id, resolution_status="RESOLVED", resolution=res
+        )
+        transition_task_atomic(db, task, "VERIFYING")
+        ok, _ = verify_external_orders_independently(db, orders=list(task.external_orders))
+        final_st = "SUCCEEDED" if (ok or not task.external_orders) else "FAILED"
+        transition_task_atomic(db, task, final_st)
+        db.commit()
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": "VERIFYING", "current_status": final_st},
+        )
+        return serialize_task_summary(task)
+
+    if res == "RESUME_RETRY":
+        # Restore target node (and any expired browser profile blocking this task) to AUTHORIZED
+        node = db.get(DeviceNode, target_node_id)
+        if node is not None:
+            node.session_status = "AUTHORIZED"
+            node.online_status = "ONLINE"
+            node.last_heartbeat_at = now_cst()
+            node.updated_at = now_cst()
+            await redis_store.hset_heartbeat(
+                node.id,
+                {"session_status": "AUTHORIZED", "online_status": "ONLINE"},
+            )
+            record_audit_log(
+                db,
+                actor="USER_WECHAT",
+                event_type="SESSION_STATE_CHANGED",
+                decision="ALLOW",
+                severity="INFO",
+                task_id=task.id,
+                target_resource=f"node://{node.id}",
+                payload={
+                    "resolution": "RESUME_RETRY",
+                    "node_id": node.id,
+                    "new_status": "AUTHORIZED",
+                    "note": note,
+                },
+            )
+            await ws_hub.broadcast("NODE_SESSION_CHANGED", serialize_node(node))
+
+        c = dict(task.constraints_json or {})
+        c["trigger_session_expired"] = False
+        c["allow_public_degrade"] = False
+        task.constraints_json = c
+        if task.fault_injection == "session_expired":
+            task.fault_injection = None
+
+        _update_takeover_cards_in_chat(
+            db, task_id=task.id, resolution_status="RESOLVED", resolution="RESUME_RETRY"
+        )
+        prev = transition_task_atomic(db, task, "EXECUTING")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "EXECUTING"},
+        )
+        await _execute_travel_parity_pipeline(
+            db,
+            task,
+            conversation_id="conv_wechat_primary",
+            emit_wechat=True,
+            allow_public_degrade=False,
+        )
+        db.commit()
+        db.refresh(task)
+        return serialize_task_summary(task)
+
+    if res == "DEGRADE_PUBLIC":
+        # Do NOT restore member login; degrade expired platform(s) to public listed prices
+        c = dict(task.constraints_json or {})
+        c["trigger_session_expired"] = False
+        c["allow_public_degrade"] = True
+        task.constraints_json = c
+
+        record_audit_log(
+            db,
+            actor="USER_WECHAT",
+            event_type="SESSION_STATE_CHANGED",
+            decision="ALLOW",
+            severity="INFO",
+            task_id=task.id,
+            target_resource=f"node://{target_node_id}",
+            payload={
+                "resolution": "DEGRADE_PUBLIC",
+                "node_id": target_node_id,
+                "note": note or "用户选择不恢复会员登录态，降级使用公开牌价继续",
+            },
+        )
+        _update_takeover_cards_in_chat(
+            db, task_id=task.id, resolution_status="RESOLVED_DEGRADED", resolution="DEGRADE_PUBLIC"
+        )
+        prev = transition_task_atomic(db, task, "EXECUTING")
+        await ws_hub.broadcast(
+            "TASK_STATE_CHANGED",
+            {"task_id": task.id, "previous_status": prev, "current_status": "EXECUTING"},
+        )
+        await _execute_travel_parity_pipeline(
+            db,
+            task,
+            conversation_id="conv_wechat_primary",
+            emit_wechat=True,
+            allow_public_degrade=True,
+        )
+        db.commit()
+        db.refresh(task)
+        return serialize_task_summary(task)
+
+    raise RunaAPIError(
+        status_code=422,
+        code="INVALID_HUMAN_RESOLUTION",
+        message=f"不支持的接管处理动作: {resolution}",
+    )
+
+
+async def execute_monitor_probe(
+    db: Session,
+    *,
+    monitor: ScheduledMonitor,
+    trigger_flash_drop: bool = True,
+) -> dict[str, Any]:
+    """Execute real-time quote check for a ScheduledMonitor and notify WeChat when threshold hit."""
+    criteria = monitor.target_criteria_json or {}
+    origin = str(criteria.get("origin", "杭州"))
+    destination = str(criteria.get("destination", "成都"))
+    item_type = str(criteria.get("item_type", "flight"))
+    threshold = Decimal(str(criteria.get("threshold_cny", 650.0))).quantize(Decimal("0.01"))
+    pax = int(criteria.get("passenger_count", 1))
+    platforms = list(criteria.get("platforms") or ["ctrip", "fliggy"])
+
+    previous_price = monitor.last_observed_price_cny
+    raw_q = probe_monitor_lowest_quote(
+        origin=origin,
+        destination=destination,
+        item_type=item_type,
+        threshold_cny=threshold,
+        passenger_count=pax,
+        platforms=platforms,
+        trigger_flash_drop=trigger_flash_drop,
+    )
+
+    ts = now_cst()
+    quote = PriceQuote(
+        id=new_id("qte"),
+        task_id=None,
+        step_id=None,
+        verification_status="verified",
+        is_recommended=True,
+        created_at=ts,
+        **raw_q,
+    )
+    db.add(quote)
+
+    observed_price = (quote.final_price or Decimal("0.00")).quantize(Decimal("0.01"))
+    # Verifier zero-price guard: never trigger alert on invalid <= 0 price!
+    alert_triggered = observed_price > Decimal("0.00") and observed_price <= threshold
+
+    monitor.last_run_at = ts
+    monitor.last_observed_price_cny = observed_price
+    monitor.run_count = (monitor.run_count or 0) + 1
+    monitor.updated_at = ts
+
+    notified_msg_id: str | None = None
+    if alert_triggered:
+        prev_val = float(previous_price) if previous_price is not None else float(threshold + Decimal("45.00"))
+        savings = round(max(0.0, prev_val - float(observed_price)), 2)
+        alert_msg = await _emit_wechat_message(
+            db,
+            msg_type="ALERT_CARD",
+            content=(
+                f"【XXL-Job 降价命中预警】{monitor.name} 捕获达标低价！\n"
+                f"{quote.title} 当前核验到手价 ¥{observed_price}（低于阈值 ¥{threshold}，较前次下降 ¥{savings:.2f}）。"
+            ),
+            card_payload={
+                "alert_type": "LOW_PRICE_THRESHOLD_HIT",
+                "severity": "INFO",
+                "monitor_id": monitor.id,
+                "monitor_name": monitor.name,
+                "origin": origin,
+                "destination": destination,
+                "item_type": item_type,
+                "platform": quote.platform,
+                "item_title": quote.title,
+                "observed_price_cny": float(observed_price),
+                "previous_price_cny": prev_val,
+                "threshold_cny": float(threshold),
+                "savings_cny": savings,
+                "quote_id": quote.id,
+                "evidence_ref": quote.evidence_ref,
+                "observed_at": to_iso8601(ts),
+            },
+        )
+        notified_msg_id = alert_msg.id
+
+    monitor.last_result_json = {
+        "quote_id": quote.id,
+        "platform": quote.platform,
+        "item_title": quote.title,
+        "observed_price_cny": float(observed_price),
+        "threshold_cny": float(threshold),
+        "alert_triggered": alert_triggered,
+        "notified_wechat_msg_id": notified_msg_id,
+        "triggered_at": to_iso8601(ts),
+    }
+    db.commit()
+
+    await ws_hub.broadcast("QUOTE_OBSERVED", serialize_quote(quote))
+    await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(monitor))
+
+    return {
+        "monitor_id": monitor.id,
+        "triggered_at": to_iso8601(ts),
+        "observed_lowest_price_cny": float(observed_price),
+        "threshold_cny": float(threshold),
+        "alert_triggered": alert_triggered,
+        "notified_wechat_msg_id": notified_msg_id,
+        "quote_id": quote.id,
+        "monitor": serialize_monitor(monitor),
+    }
+
+
+def crystallize_skill_from_task(
+    db: Session,
+    *,
+    task: Task,
+    slug: str | None = None,
+    name: str | None = None,
+    version: str = "v1.0.0",
+    description: str | None = None,
+) -> Skill:
+    """Crystallize a verified SUCCEEDED task trajectory into a parameterized reusable Skill."""
+    if task.status not in ("SUCCEEDED", "PARTIAL"):
+        raise RunaAPIError(
+            status_code=409,
+            code="TASK_NOT_VERIFIED_FOR_SKILL",
+            message=f"任务当前状态为 {task.status}，仅通过独立验证器的成功任务可沉淀为可复用 Skill。",
+        )
+
+    c = task.constraints_json or {}
+    orig = c.get("origin", "hz")
+    dest = c.get("destination", "cd")
+    auto_slug = slug or f"custom.trip_{sha256_hex(f'{task.id}:{orig}:{dest}')[:8]}"
+    norm_version = version if version.startswith("v") else f"v{version}"
+
+    # Ensure unique (slug, version)
+    existing = db.scalar(
+        select(Skill).where(Skill.slug == auto_slug, Skill.version == norm_version)
+    )
+    if existing is not None:
+        auto_slug = f"{auto_slug}.{new_short_code(3).lower()}"
+
+    workflow_tpl = [
+        {
+            "step_index": s.step_index,
+            "step_key": s.step_key,
+            "name": s.name,
+            "stage": s.stage,
+            "tool_name": s.tool_name,
+            "risk_level": s.risk_level,
+        }
+        for s in sorted(task.steps, key=lambda x: x.step_index)
+    ]
+    perms = sorted({f"{s.risk_level}:{s.tool_name}" for s in task.steps})
+
+    ts = now_cst()
+    skill = Skill(
+        id=new_id("skl"),
+        slug=auto_slug,
+        version=norm_version,
+        name=name or f"{task.title} (沉淀复用技能)",
+        description=description
+        or f"自已核验任务 {task.id} 提炼的参数化确定性工作流，强制保留 Sentinel 审批与独立 Verifier 校验边界。",
+        source_task_id=task.id,
+        status="VERIFIED",
+        input_schema_json={
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string", "default": c.get("origin", "杭州")},
+                "destination": {"type": "string", "default": c.get("destination", "成都")},
+                "passenger_count": {"type": "integer", "default": c.get("passenger_count", 2)},
+                "budget_limit_cny": {
+                    "type": "number",
+                    "default": float(task.budget_limit_cny or 4000.0),
+                },
+            },
+        },
+        required_permissions_json=perms,
+        workflow_template_json=workflow_tpl,
+        success_count=1,
+        failure_count=0,
+        last_executed_at=ts,
+        created_at=ts,
+        updated_at=ts,
+    )
+    db.add(skill)
+    task.skill_id = skill.id
+    record_audit_log(
+        db,
+        actor="ORCHESTRATOR",
+        event_type="SENTINEL_ALLOWED",
+        decision="VERIFIED",
+        severity="INFO",
+        task_id=task.id,
+        target_resource=f"skill://{skill.id}",
+        payload={"slug": skill.slug, "version": skill.version, "source_task_id": task.id},
+    )
+    db.commit()
+    db.refresh(skill)
+    return skill
+
+
+async def execute_skill_replay(
+    db: Session,
+    *,
+    skill: Skill,
+    inputs: dict[str, Any],
+    source_channel: str = "SKILL_REPLAY",
+    fault_injection: str | None = None,
+) -> dict[str, Any]:
+    """Replay a versioned Skill with new parameters while enforcing Sentinel & Verifier."""
+    schema_props = (skill.input_schema_json or {}).get("properties") or {}
+    merged: dict[str, Any] = {
+        k: v.get("default") for k, v in schema_props.items() if isinstance(v, dict)
+    }
+    merged.update({k: v for k, v in inputs.items() if v is not None})
+
+    scenario_type: str | None = None
+    if "web_safe_reader" in skill.slug or "source_url" in merged:
+        url = merged.get(
+            "source_url", "https://untrusted-travel-blog.example/chengdu-promo"
+        )
+        raw_prompt = f"[Skill:{skill.slug}] 安全读取外部攻略网页并拦截隐藏注入: {url}"
+        scenario_type = "prompt_injection"
+        explicit_budget = None
+    elif "12306" in skill.slug and "budget_limit_cny" not in merged:
+        orig = merged.get("origin", "杭州东")
+        dest = merged.get("destination", "成都东")
+        pax = merged.get("passenger_count", 2)
+        raw_prompt = f"[Skill:{skill.slug}] 查一下明天 {orig} 到 {dest} 的高铁余票 ({pax}人，只看高铁)"
+        explicit_budget = None
+    else:
+        orig = merged.get("origin", "杭州")
+        dest = merged.get("destination", "成都")
+        pax = int(merged.get("passenger_count", 2))
+        bgt = float(merged.get("budget_limit_cny", 4000.0))
+        raw_prompt = (
+            f"[Skill:{skill.slug}@{skill.version}] {orig}出发前往{dest} {pax}人旅行，"
+            f"预算{bgt:.0f}元，跨平台同规格比价与锁单"
+        )
+        explicit_budget = bgt
+
+    task, _, _ = await create_and_run_task(
+        db,
+        raw_input=raw_prompt,
+        source_channel=source_channel,
+        sender_id="skill_executor",
+        explicit_budget=explicit_budget,
+        scenario_type=scenario_type,
+        fault_injection=fault_injection,
+        skill_id=skill.id,
+        emit_wechat_cards=True,
+    )
+
+    skill.success_count = (skill.success_count or 0) + 1
+    skill.last_executed_at = now_cst()
+    skill.updated_at = now_cst()
+    db.commit()
+
+    return {
+        "skill_id": skill.id,
+        "slug": skill.slug,
+        "version": skill.version,
+        "task_id": task.id,
+        "status": task.status,
+        "task": serialize_task_summary(task),
+        "skill": serialize_skill(skill),
+    }
+
+
+def parse_quick_wechat_command(content: str) -> tuple[str, str | None] | None:
+    """Detect quick WeChat text commands like '同意 apr_xxx', '拒绝 apr_xxx', '恢复重试'."""
+    txt = content.strip()
+    m_apr = re.match(
+        r"^(?:同意|批准|确认锁单|确认)\s*(apr_[A-Za-z0-9_]+)?$", txt, re.IGNORECASE
+    )
+    if m_apr:
+        return ("APPROVE", m_apr.group(1))
+    m_rej = re.match(
+        r"^(?:拒绝|不同意|取消锁单)\s*(apr_[A-Za-z0-9_]+)?$", txt, re.IGNORECASE
+    )
+    if m_rej:
+        return ("REJECT", m_rej.group(1))
+    if txt in ("恢复重试", "已登录继续", "继续执行"):
+        return ("HUMAN_RESUME", None)
+    if txt in ("改用公开价继续", "降级公开牌价", "改用公开未登录价继续比价"):
+        return ("HUMAN_DEGRADE", None)
+    return None

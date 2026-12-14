@@ -1,0 +1,102 @@
+"""Standardized Multi-Platform Price Quotes & Parity Matrix Endpoint (/api/v1/quotes)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models.entities import PriceQuote, Task
+from app.schemas.contracts import serialize_quote
+
+router = APIRouter(prefix="/quotes", tags=["Standardized Quotes"])
+
+
+@router.get("")
+async def list_quotes(
+    task_id: str | None = Query(default=None),
+    item_type: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    verified_only: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    stmt = select(PriceQuote)
+    if task_id:
+        stmt = stmt.where(PriceQuote.task_id == task_id)
+    if item_type:
+        stmt = stmt.where(PriceQuote.item_type == item_type)
+    if platform:
+        stmt = stmt.where(PriceQuote.platform == platform)
+    if verified_only:
+        stmt = stmt.where(PriceQuote.verification_status == "verified")
+
+    stmt = stmt.order_by(PriceQuote.created_at.desc()).limit(limit)
+    rows = list(db.scalars(stmt).all())
+
+    uncovered_sources: list[str] = [
+        "航司官方原生 App 专享闪促券未接入手机节点，未纳入本次自动核算"
+    ]
+    if task_id:
+        t = db.get(Task, task_id)
+        if t and isinstance(t.result_summary_json, dict):
+            unc = t.result_summary_json.get("uncovered_sources")
+            if isinstance(unc, list) and unc:
+                uncovered_sources = [str(u) for u in unc]
+
+    serialized_all = [serialize_quote(q) for q in rows]
+
+    # Group by canonical_spec_hash or (item_type, leg, origin, destination)
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    group_meta: dict[str, tuple[str, str]] = {}
+
+    for sq in serialized_all:
+        spec = sq.get("specification") or {}
+        leg = spec.get("leg") or sq["item_type"]
+        orig = spec.get("origin", "")
+        dest = spec.get("destination", "")
+        pax = spec.get("passenger_count", 2)
+        c_hash = spec.get("canonical_spec_hash") or f"{sq['item_type']}:{leg}:{orig}:{dest}"
+
+        if sq["item_type"] == "hotel":
+            label = f"{spec.get('standard_hotel_name', sq['title'])} | {spec.get('nights', 2)}晚含双早 | {pax}成人"
+        else:
+            leg_cn = "去程" if leg == "outbound" else ("返程" if leg == "return" else "单程")
+            label = f"{leg_cn} {orig}->{dest} | {sq['item_type'].upper()} | {pax}成人同规格"
+
+        grouped[c_hash].append(sq)
+        group_meta[c_hash] = (label, sq["item_type"])
+
+    comparison_groups: list[dict[str, Any]] = []
+    for g_hash, g_quotes in grouped.items():
+        g_quotes.sort(
+            key=lambda x: x["final_price"] if x["final_price"] is not None else 999999.0
+        )
+        valid_prices = [x["final_price"] for x in g_quotes if x["final_price"] is not None]
+        lowest = min(valid_prices) if valid_prices else None
+        rec = next((x["id"] for x in g_quotes if x.get("is_recommended")), None)
+        if rec is None and g_quotes:
+            rec = g_quotes[0]["id"]
+        label, i_type = group_meta[g_hash]
+        comparison_groups.append(
+            {
+                "group_key": label,
+                "canonical_spec_hash": g_hash,
+                "item_type": i_type,
+                "lowest_final_price": lowest,
+                "recommended_quote_id": rec,
+                "quotes": g_quotes,
+            }
+        )
+
+    return {
+        "total": len(serialized_all),
+        "uncovered_sources": uncovered_sources,
+        "comparison_groups": comparison_groups,
+        "quotes": serialized_all,
+        "items": serialized_all,
+    }

@@ -1,0 +1,474 @@
+/* ==========================================================================
+   双模态无缝协同布局骨架 (Dual-Surface Workspace Grid)
+   ========================================================================== */
+.runa-app-shell {
+  display: grid;
+  grid-template-columns: var(--wechat-pane-width) minmax(0, 1fr);
+  height: 100dvh;
+  width: 100vw;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  transition: grid-template-columns var(--duration-drawer) var(--ease-out-expo);
+}
+
+.runa-app-shell.is-wechat-collapsed {
+  grid-template-columns: var(--wechat-pane-collapsed-width) minmax(0, 1fr);
+}
+
+.wechat-companion-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background-color: var(--wechat-bg);
+  border-right: 1px solid var(--border-strong);
+  overflow: hidden;
+  position: relative;
+  z-index: 5;
+}
+
+.os-control-plane {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-width: 0;
+  background-color: var(--bg-canvas);
+}
+
+/* ==========================================================================
+   顶部系统态势栏 (Top System Posture Bar)
+   ========================================================================== */
+.os-posture-topbar {
+  height: var(--os-topbar-height);
+  padding: 0 var(--space-4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.os-brand-cluster {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.os-brand-wordmark {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ink-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.os-brand-seal {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background-color: var(--jade-600);
+  display: inline-block;
+}
+
+.os-brand-subtitle {
+  font-size: 0.75rem;
+  color: var(--ink-tertiary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+@media (max-width: 1560px) {
+  .os-brand-subtitle {
+    display: none;
+  }
+}
+
+.infra-telemetry-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.infra-telemetry-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.os-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   主工作区 Tab 导航栏 (5 Workspace Tabs)
+   ========================================================================== */
+.os-workspace-tabbar {
+  height: var(--os-tabbar-height);
+  padding: 0 var(--space-4);
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-4);
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.os-nav-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  border-radius: 0;
+}
+
+.os-nav-tab:hover {
+  color: var(--ink-primary);
+}
+
+.os-nav-tab.is-active {
+  color: var(--ink-primary);
+  font-weight: 600;
+  border-bottom-color: var(--ink-primary);
+}
+
+.os-tab-counter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  background-color: var(--stone-100);
+  color: var(--stone-700);
+  border: 1px solid var(--stone-border);
+}
+
+.os-tab-counter.is-amber {
+  background-color: var(--amber-100);
+  color: var(--amber-700);
+  border-color: var(--amber-border);
+}
+
+.os-tab-counter.is-cinnabar {
+  background-color: var(--cinnabar-100);
+  color: var(--cinnabar-700);
+  border-color: var(--cinnabar-border);
+}
+
+/* ==========================================================================
+   主工作视图画布与一级纯净纸卡 (严格遵守最多 2 层容器深度)
+   ========================================================================== */
+.os-workspace-viewport {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-5) var(--space-6) var(--space-8);
+  background-color: var(--bg-canvas);
+}
+
+.workspace-view-container {
+  max-width: 1480px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.view-header-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.view-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.view-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+/* 一级纯净纸卡 (Level 1 Surface — 内部只用分割线或 subtle block，绝不套带阴影子卡) */
+.paper-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.paper-surface-header {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.paper-surface-body {
+  padding: var(--space-4);
+}
+
+/* 内衬浅底色块 (Level 2 Subtle Block — 无阴影，作为二级上限) */
+.subtle-block {
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+}
+
+/* ==========================================================================
+   通用系统按钮体系 (Buttons & Controls)
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 0.75rem;
+}
+
+.btn-primary {
+  background-color: var(--ink-primary);
+  color: var(--ink-on-accent);
+  border-color: var(--ink-primary);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: #272E3D;
+  border-color: #272E3D;
+}
+
+.btn-jade {
+  background-color: var(--jade-600);
+  color: var(--ink-on-accent);
+  border-color: var(--jade-600);
+}
+
+.btn-jade:hover:not(:disabled) {
+  background-color: var(--jade-700);
+  border-color: var(--jade-700);
+}
+
+.btn-wechat {
+  background-color: var(--wechat-green);
+  color: #FFFFFF;
+  border-color: var(--wechat-green);
+}
+
+.btn-wechat:hover:not(:disabled) {
+  background-color: var(--wechat-green-hover);
+  border-color: var(--wechat-green-hover);
+}
+
+.btn-amber {
+  background-color: var(--amber-600);
+  color: #FFFFFF;
+  border-color: var(--amber-600);
+}
+
+.btn-amber:hover:not(:disabled) {
+  background-color: var(--amber-700);
+  border-color: var(--amber-700);
+}
+
+.btn-cobalt {
+  background-color: var(--cobalt-600);
+  color: #FFFFFF;
+  border-color: var(--cobalt-600);
+}
+
+.btn-cobalt:hover:not(:disabled) {
+  background-color: var(--cobalt-700);
+  border-color: var(--cobalt-700);
+}
+
+.btn-secondary {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+}
+
+.btn-subtle {
+  background-color: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  border-color: var(--border-subtle);
+}
+
+.btn-subtle:hover:not(:disabled) {
+  background-color: var(--bg-surface-hover);
+  color: var(--ink-primary);
+}
+
+.btn-danger-outline {
+  background-color: var(--bg-surface);
+  color: var(--cinnabar-700);
+  border-color: var(--cinnabar-border);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background-color: var(--cinnabar-100);
+}
+
+.input-control,
+.select-control,
+.textarea-control {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--ink-primary);
+  padding: 6px 10px;
+  font-size: 0.8125rem;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.input-control:hover,
+.select-control:hover,
+.textarea-control:hover {
+  border-color: var(--ink-secondary);
+}
+
+.select-control {
+  height: 32px;
+  padding-right: 26px;
+}
+
+/* ==========================================================================
+   移动端底部双切面切换栏 (< 960px 激活)
+   ========================================================================== */
+.mobile-surface-switcher {
+  display: none;
+}
+
+@media (max-width: 1279px) and (min-width: 960px) {
+  :root {
+    --wechat-pane-width: 356px;
+  }
+  .os-brand-subtitle {
+    display: none;
+  }
+  .os-posture-topbar,
+  .os-workspace-tabbar,
+  .os-workspace-viewport {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+}
+
+@media (max-width: 959px) {
+  .runa-app-shell,
+  .runa-app-shell.is-wechat-collapsed {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+
+  .wechat-companion-pane,
+  .os-control-plane {
+    flex: 1;
+    height: calc(100dvh - 50px);
+    border-right: none;
+  }
+
+  .runa-app-shell[data-mobile-surface="os"] .wechat-companion-pane {
+    display: none;
+  }
+
+  .runa-app-shell[data-mobile-surface="wechat"] .os-control-plane {
+    display: none;
+  }
+
+  .os-brand-subtitle {
+    display: none;
+  }
+
+  .os-posture-topbar {
+    padding: 0 var(--space-3);
+    height: 48px;
+  }
+
+  .os-workspace-tabbar {
+    padding: 0 var(--space-3);
+    gap: var(--space-4);
+  }
+
+  .os-workspace-viewport {
+    padding: var(--space-3);
+  }
+
+  .mobile-surface-switcher {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    height: 50px;
+    background-color: var(--bg-surface);
+    border-top: 1px solid var(--border-strong);
+    flex-shrink: 0;
+    z-index: 30;
+  }
+
+  .mobile-surface-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    font-size: 0.8438rem;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    border: none;
+    border-radius: 0;
+  }
+
+  .mobile-surface-btn.is-active {
+    color: var(--ink-primary);
+    background-color: var(--bg-surface-subtle);
+    box-shadow: inset 0 2px 0 var(--ink-primary);
+  }
+}
