@@ -81,6 +81,8 @@ async def get_system_health() -> dict[str, Any]:
                 "model_display_name": runtime_config.llm_model_display_name,
                 "thinking_enabled": runtime_config.llm_thinking_enabled,
                 "reasoning_effort": runtime_config.llm_reasoning_effort,
+                "muse_max_react_rounds": runtime_config.muse_max_react_rounds,
+                "muse_max_wall_seconds": runtime_config.muse_max_wall_seconds,
             },
             "playwright": _playwright_health(),
             "travel_connectors": {

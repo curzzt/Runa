@@ -1376,6 +1376,202 @@ async def test_muse_soul_persistence_ideas_feed_briefing_and_ssrf_guard(
         assert r_ssrf2["ok"] is False and r_ssrf2.get("blocked") is True
 
 
+async def test_muse_long_horizon_loop_compaction_and_loop_guard(
+    live_client: AsyncClient,
+) -> None:
+    """Muse agent loop supports 20+ long-horizon rounds, context compaction, duplicate-call loop guard, and runtime hot-update."""
+    from app.config import runtime_config
+    from app.core.muse_agent import _compact_messages_if_needed, run_muse_agent_loop
+    from app.database import db_manager
+
+    # 1. Verify default 20-round budget & hot-update via PUT /api/v1/system/config
+    r_health = await live_client.get("/api/v1/system/health")
+    assert r_health.status_code == 200
+    planner_info = r_health.json()["components"]["planner"]
+    assert planner_info["muse_max_react_rounds"] == 20
+    assert planner_info["muse_max_wall_seconds"] == 150.0
+
+    r_cfg = await live_client.put(
+        "/api/v1/system/config",
+        json={"muse_max_react_rounds": 24, "muse_max_wall_seconds": 180.0},
+    )
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["muse_max_react_rounds"] == 24
+    assert r_cfg.json()["muse_max_wall_seconds"] == 180.0
+
+    # 2. Verify rolling context compaction preserves system, user, and recent tail while shrinking old verbose tool outputs
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "USER"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "fetch_webpage", "content": "A" * 12000},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c2"}]},
+        {"role": "tool", "tool_call_id": "c2", "name": "fetch_webpage", "content": "B" * 12000},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c3"}]},
+        {"role": "tool", "tool_call_id": "c3", "name": "fetch_webpage", "content": "C" * 5000},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c4"}]},
+        {"role": "tool", "tool_call_id": "c4", "name": "fetch_webpage", "content": "D" * 5000},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c5"}]},
+        {"role": "tool", "tool_call_id": "c5", "name": "fetch_webpage", "content": "E" * 5000},
+    ]
+    compacted_cnt = _compact_messages_if_needed(msgs, max_chars=20000)
+    assert compacted_cnt >= 2
+    assert "已自动压缩" in msgs[3]["content"]
+    assert msgs[-1]["content"] == "E" * 5000  # latest tail preserved verbatim
+
+    # 3. Verify 7-step (> old 5-round cap!) long-horizon execution converges cleanly
+    old_mode = runtime_config.planner_mode
+    old_key = runtime_config.llm_api_key
+    runtime_config.update({"planner_mode": "openai_compatible", "llm_api_key": "sk-test-long-horizon"})
+
+    class _MockResp:
+        def __init__(self, body: dict[str, Any]):
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    calls_long = {"n": 0}
+
+    class _LongHorizonClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "_LongHorizonClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> _MockResp:
+            calls_long["n"] += 1
+            step = calls_long["n"]
+            if step <= 7:
+                return _MockResp(
+                    {
+                        "model": "deepseek-flash",
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": f"call_step_{step}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "run_python_sandbox",
+                                                "arguments": f'{{"code": "print({step} * 100)"}}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                )
+            return _MockResp(
+                {
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "已完成 7 步连续沙箱验证并给出最终结论。",
+                            }
+                        }
+                    ],
+                }
+            )
+
+    # 4. Verify duplicate-call loop guard automatically stops spinning after 2 consecutive dup rounds
+    calls_dup = {"n": 0}
+
+    class _DupLoopClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "_DupLoopClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> _MockResp:
+            calls_dup["n"] += 1
+            if "tools" in (kwargs.get("json") or {}):
+                return _MockResp(
+                    {
+                        "model": "deepseek-flash",
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": f"dup_{calls_dup['n']}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "run_python_sandbox",
+                                                "arguments": '{"code": "print(42)"}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                )
+            return _MockResp(
+                {
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "已自动收敛重复调用并汇总最终结果：42。",
+                            }
+                        }
+                    ],
+                }
+            )
+
+    try:
+        with db_manager.SessionLocal() as db:
+            with patch("app.core.planner.httpx.AsyncClient", _LongHorizonClient):
+                res_long = await run_muse_agent_loop(
+                    db, raw_input="帮我连续执行 7 步深度验证计算"
+                )
+            assert res_long["rounds_used"] == 8
+            assert res_long["max_rounds"] == 24
+            assert res_long["stop_reason"] == "model_converged"
+            assert len(res_long["tool_traces"]) == 7
+
+            with patch("app.core.planner.httpx.AsyncClient", _DupLoopClient):
+                res_dup = await run_muse_agent_loop(
+                    db, raw_input="重复计算 42"
+                )
+            # Round 1 executes once; Round 2 & Round 3 trigger dup guard -> converges at round 3
+            assert res_dup["rounds_used"] == 3
+            assert res_dup["stop_reason"] == "loop_guard_converged"
+            assert len(res_dup["tool_traces"]) == 1
+            assert "42" in res_dup["reply"]
+    finally:
+        runtime_config.update(
+            {
+                "planner_mode": old_mode,
+                "llm_api_key": old_key,
+                "muse_max_react_rounds": 20,
+                "muse_max_wall_seconds": 150.0,
+            }
+        )
+
+
+
 
 
 

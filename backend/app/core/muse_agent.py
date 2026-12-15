@@ -26,7 +26,56 @@ from app.utils import new_id, now_cst
 
 logger = logging.getLogger("runa.muse_agent")
 
-MAX_REACT_ROUNDS = 5
+MAX_REACT_ROUNDS = 20
+DEFAULT_MAX_WALL_SECONDS = 150.0
+DEFAULT_MAX_CONTEXT_CHARS = 96000
+MAX_TOOLS_PER_ROUND = 8
+MAX_CONSECUTIVE_ERROR_ROUNDS = 3
+MAX_CONSECUTIVE_DUPLICATE_ROUNDS = 2
+_CONCURRENT_SAFE_TOOLS = frozenset(
+    {"web_search", "fetch_webpage", "weather_lookup", "travel_price_compare", "run_python_sandbox"}
+)
+
+
+def _tool_call_signature(tool_name: str, parsed_args: dict[str, Any]) -> str:
+    try:
+        canonical = json.dumps(parsed_args or {}, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        canonical = str(parsed_args)
+    return f"{tool_name}::{canonical}"
+
+
+def _compact_messages_if_needed(messages: list[dict[str, Any]], max_chars: int) -> int:
+    """Compact older verbose tool outputs in-place when multi-round context approaches budget.
+
+    Preserves system prompt, user prompt, and the most recent 6 messages verbatim so long-horizon
+    15–20+ round research/coding workflows remain crisp without overflowing context or latency.
+    Returns number of compacted tool messages.
+    """
+    if max_chars <= 0 or len(messages) <= 8:
+        return 0
+    total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    if total_chars <= max_chars:
+        return 0
+
+    compacted = 0
+    keep_tail = 6
+    cutoff = max(2, len(messages) - keep_tail)
+    for idx in range(2, cutoff):
+        if total_chars <= int(max_chars * 0.8):
+            break
+        msg = messages[idx]
+        if msg.get("role") != "tool":
+            continue
+        content = str(msg.get("content") or "")
+        if len(content) <= 950:
+            continue
+        digest = content[:820].rstrip()
+        new_content = f"{digest}\n...[早期工具输出已自动压缩以保持长程上下文清晰，原长 {len(content)} 字符]"
+        total_chars -= len(content) - len(new_content)
+        msg["content"] = new_content
+        compacted += 1
+    return compacted
 
 
 def build_muse_system_prompt(
@@ -310,9 +359,57 @@ async def run_muse_agent_loop(
 
     step_counter = (len(task.steps) if (task is not None and task.steps) else 1) + 1
     used_model = runtime_config.llm_model
+    max_rounds = max(3, min(40, int(getattr(runtime_config, "muse_max_react_rounds", MAX_REACT_ROUNDS))))
+    max_wall_seconds = max(
+        15.0,
+        min(600.0, float(getattr(runtime_config, "muse_max_wall_seconds", DEFAULT_MAX_WALL_SECONDS))),
+    )
+    max_context_chars = max(
+        16000,
+        min(400000, int(getattr(runtime_config, "muse_max_context_chars", DEFAULT_MAX_CONTEXT_CHARS))),
+    )
+    loop_started_at = time.perf_counter()
+    seen_signatures: dict[str, int] = {}
+    consecutive_dup_rounds = 0
+    consecutive_error_rounds = 0
+    rounds_used = 0
+    stop_reason = "max_rounds_reached"
+
+    def _parse_tc_args(tc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        fn_obj = tc.get("function") or {}
+        t_name = str(fn_obj.get("name") or "")
+        raw_args = fn_obj.get("arguments") or "{}"
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+            except Exception:
+                parsed = {}
+        elif isinstance(raw_args, dict):
+            parsed = raw_args
+        else:
+            parsed = {}
+        return t_name, parsed
 
     try:
-        for round_idx in range(MAX_REACT_ROUNDS):
+        for round_idx in range(max_rounds):
+            elapsed_wall = time.perf_counter() - loop_started_at
+            # Soft-landing time budget guard: reserve ~18s for final synthesis once we've run >= 2 rounds
+            if (round_idx >= 2 and elapsed_wall >= max(12.0, max_wall_seconds - 18.0)) or (
+                elapsed_wall >= max_wall_seconds
+            ):
+                stop_reason = "time_budget_reached"
+                logger.info(
+                    "Muse ReAct time budget reached after %d rounds (%.1fs/%.1fs); transitioning to synthesis",
+                    rounds_used,
+                    elapsed_wall,
+                    max_wall_seconds,
+                )
+                break
+
+            compacted = _compact_messages_if_needed(messages, max_context_chars)
+            if compacted:
+                logger.info("Muse ReAct compacted %d older tool observation(s) before round %d", compacted, round_idx + 1)
+
             # Tool-calling rounds use fast non-thinking mode so function calls are clean & reliable
             req_payload = planner_mod._build_chat_completion_payload(
                 model=runtime_config.llm_model,
@@ -335,12 +432,14 @@ async def run_muse_agent_loop(
                 resp.raise_for_status()
                 data = resp.json()
 
+            rounds_used = round_idx + 1
             used_model = str(data.get("model") or used_model)
             msg_obj = (data.get("choices") or [{}])[0].get("message") or {}
             tool_calls = msg_obj.get("tool_calls") or []
 
             if not tool_calls:
                 # Model decided it has everything needed — deliver final answer!
+                stop_reason = "model_converged"
                 final_text = _extract_reasoning_or_content(msg_obj)
                 if final_text:
                     if on_delta is not None:
@@ -354,6 +453,9 @@ async def run_muse_agent_loop(
                         "history_messages_used": len(history_turns),
                         "tool_traces": tool_traces,
                         "artifacts": ctx.created_artifacts or [],
+                        "rounds_used": rounds_used,
+                        "max_rounds": max_rounds,
+                        "stop_reason": stop_reason,
                     }
                 break
 
@@ -366,40 +468,79 @@ async def run_muse_agent_loop(
                 }
             )
 
-            # Execute all tool calls requested in this round
-            async def _run_one(tc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int]:
-                fn_obj = tc.get("function") or {}
-                t_name = str(fn_obj.get("name") or "")
-                raw_args = fn_obj.get("arguments") or "{}"
-                if isinstance(raw_args, str):
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                    except Exception:
-                        parsed_args = {}
-                elif isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                else:
-                    parsed_args = {}
+            batch = tool_calls[:MAX_TOOLS_PER_ROUND]
+            prepared: list[tuple[int, dict[str, Any], str, dict[str, Any], bool]] = []
+            round_dup_count = 0
+            for idx_tc, tc in enumerate(batch):
+                t_name, parsed_args = _parse_tc_args(tc)
+                sig = _tool_call_signature(t_name, parsed_args)
+                is_dup = seen_signatures.get(sig, 0) >= 1
+                seen_signatures[sig] = seen_signatures.get(sig, 0) + 1
+                if is_dup:
+                    round_dup_count += 1
+                prepared.append((idx_tc, tc, t_name, parsed_args, is_dup))
+
+            async def _exec_prepared(
+                item: tuple[int, dict[str, Any], str, dict[str, Any], bool],
+            ) -> tuple[int, dict[str, Any], str, dict[str, Any], dict[str, Any], int, bool]:
+                idx_tc, tc, t_name, parsed_args, is_dup = item
+                if is_dup:
+                    return (
+                        idx_tc,
+                        tc,
+                        t_name,
+                        parsed_args,
+                        {
+                            "ok": False,
+                            "duplicate_guarded": True,
+                            "hint": (
+                                f"工具 `{t_name}` 已使用完全相同的参数执行过。"
+                                "请直接利用之前的工具返回结果、更换新关键词/新方案，或立刻整理最终答复。"
+                            ),
+                        },
+                        1,
+                        True,
+                    )
                 t0 = time.perf_counter()
                 obs = await dispatch_muse_tool(ctx, t_name, parsed_args)
                 elapsed_ms = max(5, int((time.perf_counter() - t0) * 1000))
-                return tc, parsed_args, obs, elapsed_ms
+                return idx_tc, tc, t_name, parsed_args, obs, elapsed_ms, False
 
-            # Run tools sequentially when DB session is shared, or gather read-only tools safely
-            for tc in tool_calls[:6]:
-                tc_item, parsed_args, obs, elapsed_ms = await _run_one(tc)
-                t_name = str((tc_item.get("function") or {}).get("name") or "")
-                trace = await _record_tool_step(
-                    db,
-                    task=task,
-                    step_index=step_counter,
-                    tool_name=t_name,
-                    args=parsed_args,
-                    result=obs,
-                    duration_ms=elapsed_ms,
-                )
-                step_counter += 1
-                tool_traces.append(trace)
+            # Run pure read-only tools concurrently; run DB-mutating tools sequentially on shared session
+            concurrent_items = [it for it in prepared if (not it[4]) and it[2] in _CONCURRENT_SAFE_TOOLS]
+            sequential_items = [it for it in prepared if it[4] or it[2] not in _CONCURRENT_SAFE_TOOLS]
+
+            executed_map: dict[int, tuple[int, dict[str, Any], str, dict[str, Any], dict[str, Any], int, bool]] = {}
+            if len(concurrent_items) >= 2:
+                concurrent_results = await asyncio.gather(*(_exec_prepared(it) for it in concurrent_items))
+                for res in concurrent_results:
+                    executed_map[res[0]] = res
+            else:
+                for it in concurrent_items:
+                    res = await _exec_prepared(it)
+                    executed_map[res[0]] = res
+
+            for it in sequential_items:
+                res = await _exec_prepared(it)
+                executed_map[res[0]] = res
+
+            round_all_failed = True
+            for idx_tc in range(len(prepared)):
+                _, tc_item, t_name, parsed_args, obs, elapsed_ms, is_dup = executed_map[idx_tc]
+                if not is_dup:
+                    trace = await _record_tool_step(
+                        db,
+                        task=task,
+                        step_index=step_counter,
+                        tool_name=t_name,
+                        args=parsed_args,
+                        result=obs,
+                        duration_ms=elapsed_ms,
+                    )
+                    step_counter += 1
+                    tool_traces.append(trace)
+                    if trace["ok"]:
+                        round_all_failed = False
                 messages.append(
                     {
                         "role": "tool",
@@ -409,14 +550,35 @@ async def run_muse_agent_loop(
                     }
                 )
 
+            if round_dup_count == len(prepared):
+                consecutive_dup_rounds += 1
+            else:
+                consecutive_dup_rounds = 0
+
+            if round_all_failed and round_dup_count < len(prepared):
+                consecutive_error_rounds += 1
+            else:
+                consecutive_error_rounds = 0
+
             logger.info(
-                "Muse ReAct round %d executed %d tool(s): %s",
+                "Muse ReAct round %d/%d executed %d tool(s) (dups=%d, elapsed=%.1fs)",
                 round_idx + 1,
-                len(tool_calls),
-                [t["tool"] for t in tool_traces[-len(tool_calls):]],
+                max_rounds,
+                len(prepared),
+                round_dup_count,
+                time.perf_counter() - loop_started_at,
             )
 
-        # Final synthesis pass after hitting MAX_REACT_ROUNDS (streamed with thinking if enabled)
+            if consecutive_dup_rounds >= MAX_CONSECUTIVE_DUPLICATE_ROUNDS:
+                stop_reason = "loop_guard_converged"
+                logger.info("Muse ReAct duplicate loop guard triggered at round %d; converging", round_idx + 1)
+                break
+            if consecutive_error_rounds >= MAX_CONSECUTIVE_ERROR_ROUNDS:
+                stop_reason = "consecutive_error_guard"
+                logger.info("Muse ReAct consecutive error guard triggered at round %d; converging", round_idx + 1)
+                break
+
+        # Final synthesis pass after hitting budget/guard/max_rounds (streamed with thinking if enabled)
         messages.append(
             {
                 "role": "user",
@@ -435,6 +597,9 @@ async def run_muse_agent_loop(
                 "history_messages_used": len(history_turns),
                 "tool_traces": tool_traces,
                 "artifacts": ctx.created_artifacts or [],
+                "rounds_used": rounds_used,
+                "max_rounds": max_rounds,
+                "stop_reason": stop_reason,
             }
     except Exception as exc:
         logger.warning("Muse ReAct agent loop failed (%s); falling back to direct reply", exc)
@@ -448,4 +613,7 @@ async def run_muse_agent_loop(
     )
     fb["tool_traces"] = tool_traces
     fb["artifacts"] = ctx.created_artifacts or []
+    fb["rounds_used"] = rounds_used
+    fb["max_rounds"] = max_rounds
+    fb["stop_reason"] = "fallback"
     return fb

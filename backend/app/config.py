@@ -79,6 +79,18 @@ class Settings(BaseSettings):
         default=16,
         validation_alias=AliasChoices("MEMORY_MAX_HISTORY_MESSAGES", "LLM_CONTEXT_WINDOW_MESSAGES"),
     )
+    muse_max_react_rounds: int = Field(
+        default=20,
+        validation_alias=AliasChoices("MUSE_MAX_REACT_ROUNDS", "AGENT_MAX_REACT_ROUNDS"),
+    )
+    muse_max_wall_seconds: float = Field(
+        default=150.0,
+        validation_alias=AliasChoices("MUSE_MAX_WALL_SECONDS", "AGENT_MAX_WALL_SECONDS"),
+    )
+    muse_max_context_chars: int = Field(
+        default=96000,
+        validation_alias=AliasChoices("MUSE_MAX_CONTEXT_CHARS", "AGENT_MAX_CONTEXT_CHARS"),
+    )
 
     # Multi-Account Auth & Session Signing
     auth_secret_key: str = Field(
@@ -174,6 +186,9 @@ class RuntimeConfigManager:
         self.llm_thinking_enabled: bool = base.llm_thinking_enabled
         effort = (base.llm_reasoning_effort or "high").strip().lower()
         self.llm_reasoning_effort: str = effort if effort in ("low", "high", "max") else "high"
+        self.muse_max_react_rounds: int = max(3, min(40, int(base.muse_max_react_rounds)))
+        self.muse_max_wall_seconds: float = max(15.0, min(600.0, float(base.muse_max_wall_seconds)))
+        self.muse_max_context_chars: int = max(16000, min(400000, int(base.muse_max_context_chars)))
         self.default_budget_limit_cny: Decimal = base.default_budget_limit_cny
         self.single_order_limit_cny: Decimal = base.single_order_limit_cny
         self.approval_ttl_seconds: int = base.approval_ttl_seconds
@@ -244,6 +259,12 @@ class RuntimeConfigManager:
             effort = str(updates["llm_reasoning_effort"]).strip().lower()
             if effort in ("low", "high", "max"):
                 self.llm_reasoning_effort = effort
+        if "muse_max_react_rounds" in updates and updates["muse_max_react_rounds"] is not None:
+            self.muse_max_react_rounds = max(3, min(40, int(updates["muse_max_react_rounds"])))
+        if "muse_max_wall_seconds" in updates and updates["muse_max_wall_seconds"] is not None:
+            self.muse_max_wall_seconds = max(15.0, min(600.0, float(updates["muse_max_wall_seconds"])))
+        if "muse_max_context_chars" in updates and updates["muse_max_context_chars"] is not None:
+            self.muse_max_context_chars = max(16000, min(400000, int(updates["muse_max_context_chars"])))
         if (
             "default_budget_limit_cny" in updates
             and updates["default_budget_limit_cny"] is not None
@@ -332,6 +353,9 @@ class RuntimeConfigManager:
             "llm_model_display_name": self.llm_model_display_name,
             "llm_thinking_enabled": self.llm_thinking_enabled,
             "llm_reasoning_effort": self.llm_reasoning_effort,
+            "muse_max_react_rounds": self.muse_max_react_rounds,
+            "muse_max_wall_seconds": self.muse_max_wall_seconds,
+            "muse_max_context_chars": self.muse_max_context_chars,
             "llm_api_key_configured": self.llm_api_key_configured,
             "llm_api_key_masked": self.llm_api_key_masked,
             "default_budget_limit_cny": float(self.default_budget_limit_cny),

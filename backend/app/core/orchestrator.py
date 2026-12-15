@@ -656,8 +656,10 @@ async def _execute_general_assistant_pipeline(
         target_resource=f"llm://{llm_res['model']}",
         payload={
             "summary": (
-                f"已完成 Muse 多步自主推理与工具执行（模型：{llm_res['model']}，"
+                f"已完成 Muse 长程自主推理与工具执行（模型：{llm_res['model']}，"
+                f"推进 {llm_res.get('rounds_used', 1)}/{llm_res.get('max_rounds', 20)} 轮，"
                 f"调用工具 {len(tool_traces)} 次，生成成果 {len(created_artifacts)} 份，"
+                f"收敛原因：{llm_res.get('stop_reason', 'model_converged')}，"
                 f"参考前 {llm_res.get('history_messages_used', 0)} 条对话）"
             )
         },
@@ -670,6 +672,9 @@ async def _execute_general_assistant_pipeline(
         "model": llm_res["model"],
         "provider": llm_res["provider"],
         "history_messages_used": llm_res.get("history_messages_used", 0),
+        "rounds_used": llm_res.get("rounds_used", 1),
+        "max_rounds": llm_res.get("max_rounds", 20),
+        "stop_reason": llm_res.get("stop_reason", "model_converged"),
         "tool_traces": tool_traces,
         "artifacts": created_artifacts,
     }
