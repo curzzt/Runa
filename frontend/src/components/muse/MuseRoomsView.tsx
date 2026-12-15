@@ -212,7 +212,16 @@ export function MuseRoomsView({
               tasks.slice(0, 12).map((t) => {
                 const isSelected = t.id === (selectedTaskId || activeDetail?.id)
                 const done = t.status === 'SUCCEEDED'
-                const pct = done ? 100 : t.status === 'WAITING_APPROVAL' ? 70 : t.status === 'EXECUTING' ? 50 : 35
+                const failed = t.status === 'FAILED' || t.status === 'CANCELLED'
+                const pct = done
+                  ? 100
+                  : failed
+                    ? 100
+                    : t.status === 'WAITING_APPROVAL'
+                      ? 70
+                      : t.status === 'EXECUTING'
+                        ? 50
+                        : 35
                 return (
                   <div
                     key={t.id}
@@ -237,7 +246,16 @@ export function MuseRoomsView({
                     <div className="muse-progress-track">
                       <div
                         className={`muse-progress-fill ${done ? '' : 'is-active'}`}
-                        style={{ width: `${pct}%` }}
+                        style={{
+                          width: `${pct}%`,
+                          ...(failed
+                            ? {
+                                background:
+                                  t.status === 'FAILED' ? '#E11D48' : '#A8A29E',
+                                opacity: 0.45,
+                              }
+                            : {}),
+                        }}
                       />
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--muse-ink-3)' }}>
@@ -413,7 +431,16 @@ export function MuseRoomsView({
                 </div>
               ) : (
                 <div className="muse-editorial-grid">
-                  {quotesBundle.quotes.slice(0, 12).map((q) => (
+                  {Array.from(
+                    new Map(
+                      quotesBundle.quotes.map((q) => [
+                        `${q.platform}|${q.title}|${q.final_price ?? q.listed_price}`,
+                        q,
+                      ]),
+                    ).values(),
+                  )
+                    .slice(0, 12)
+                    .map((q) => (
                     <div
                       key={q.id}
                       className="muse-editorial-card"
