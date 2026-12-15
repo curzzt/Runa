@@ -942,6 +942,61 @@ def _text_mentions_city_token(raw_input: str, candidate_city: str) -> bool:
     return bool(stem) and (c in raw_input or stem in raw_input)
 
 
+def _is_deepseek_v4_endpoint(base_url: str, model: str) -> bool:
+    url_l = (base_url or "").lower()
+    model_l = (model or "").strip().lower()
+    return (
+        "deepseek.com" in url_l
+        or model_l.startswith("deepseek-flash")
+        or model_l.startswith("deepseek-v4")
+    )
+
+
+def _build_chat_completion_payload(
+    *,
+    model: str,
+    base_url: str,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+    structured_json: bool = False,
+    thinking_enabled: bool = True,
+    reasoning_effort: str = "high",
+) -> dict[str, Any]:
+    """Build official DeepSeek-V4.1-Flash-1214 / OpenAI-compatible Chat Completions request body.
+
+    Per DeepSeek official docs (2026-12-14):
+    - `deepseek-flash` routes to `DeepSeek-V4.1-Flash-1214` (thinking ON by default, effort=`high`).
+    - For structured JSON slot extraction, explicitly disable thinking (`thinking.type = disabled`)
+      and request `response_format = json_object` for low-latency deterministic parsing.
+    - When thinking is enabled, pass `thinking: {"type": "enabled"}` and `reasoning_effort`
+      (`low` / `high` / `max`), and omit `temperature` (ignored in thinking mode).
+    """
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    is_deepseek = _is_deepseek_v4_endpoint(base_url, model)
+    if is_deepseek:
+        if structured_json:
+            payload["thinking"] = {"type": "disabled"}
+            payload["response_format"] = {"type": "json_object"}
+            payload["temperature"] = temperature
+        elif thinking_enabled:
+            effort = (reasoning_effort or "high").strip().lower()
+            if effort not in ("low", "high", "max"):
+                effort = "high"
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = effort
+        else:
+            payload["thinking"] = {"type": "disabled"}
+            payload["temperature"] = temperature
+    else:
+        payload["temperature"] = temperature
+    return payload
+
+
 async def generate_execution_plan(
     raw_input: str,
     *,
@@ -949,7 +1004,7 @@ async def generate_execution_plan(
     scenario_type: str | None = None,
     fault_injection: str | None = None,
 ) -> dict[str, Any]:
-    """Generate structured DAG plan via OpenAI-compatible LLM (DeepSeek / OpenAI) with strict zero-hallucination guardrails."""
+    """Generate structured DAG plan via OpenAI-compatible LLM (DeepSeek-V4.1-Flash-1214 / OpenAI) with strict zero-hallucination guardrails."""
     base_plan = _deterministic_extract_and_plan(
         raw_input,
         explicit_budget=explicit_budget,
@@ -970,6 +1025,7 @@ async def generate_execution_plan(
     det_pax = base_plan["constraints"].get("passenger_count")
     has_budget_kw = any(k in raw_input for k in ("预算", "上限", "控制在", "不超过", "以内"))
 
+    # Enrichment via OpenAI-compatible / DeepSeek-V4.1-Flash-1214 (non-thinking fast JSON mode)
     try:
         prompt = (
             f"当前基准日期：{today_str}。\n"
@@ -997,6 +1053,22 @@ async def generate_execution_plan(
             "}\n"
             f"用户原话：{raw_input}"
         )
+        req_payload = _build_chat_completion_payload(
+            model=runtime_config.llm_model,
+            base_url=runtime_config.llm_base_url,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "你是 Runa 零幻觉结构化规划器。严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求。只输出合法 JSON。"
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=4096,
+            temperature=0.1,
+            structured_json=True,
+        )
         async with httpx.AsyncClient(timeout=38.0) as client:
             resp = await client.post(
                 f"{runtime_config.llm_base_url}/chat/completions",
@@ -1004,20 +1076,7 @@ async def generate_execution_plan(
                     "Authorization": f"Bearer {runtime_config.llm_api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": runtime_config.llm_model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                "你是 Runa 零幻觉结构化规划器。严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求。只输出合法 JSON。"
-                            ),
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": 4096,
-                    "temperature": 0.1,
-                },
+                json=req_payload,
             )
             resp.raise_for_status()
             msg_obj = resp.json()["choices"][0]["message"]
@@ -1138,11 +1197,12 @@ async def generate_execution_plan(
 
 
 async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
-    """Generate a natural Chinese response via DeepSeek / OpenAI-compatible LLM for general WeChat inquiries."""
+    """Generate a natural Chinese response via DeepSeek-V4.1-Flash-1214 / OpenAI-compatible LLM for general WeChat inquiries."""
     if runtime_config.effective_planner == "openai_compatible":
         try:
+            active_model_label = runtime_config.llm_model_display_name
             system_prompt = (
-                "你是 Runa（个人通用执行 AI 智能体系统），运行在用户专属云服务器上，当前接入最新 DeepSeek 大模型引擎，并通过微信/企业微信与 Web 控制平面提供服务。\n"
+                f"你是 Runa（个人通用执行 AI 智能体系统），运行在用户专属云服务器上，当前接入 {active_model_label} 大模型引擎，并通过微信/企业微信与 Web 控制平面提供服务。\n"
                 "你的核心能力包括：\n"
                 "1. 通用智能问答、方案撰写、代码与日程规划；\n"
                 "2. 跨平台同规格旅行与酒店民宿比价（铁路 12306、携程旅行、飞猪旅行、美团酒店、亚朵官方直订）与先审批后锁单；\n"
@@ -1152,22 +1212,27 @@ async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
                 "- 严格忠于用户原话，严禁无中生有或脑补用户未提及的预算、人数、出发地等假设条件；\n"
                 "- 使用自然、干练、友好的中文直接作答；严禁在给用户的回复中出现任何英文大写下划线状态枚举词。"
             )
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            req_payload = _build_chat_completion_payload(
+                model=runtime_config.llm_model,
+                base_url=runtime_config.llm_base_url,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": raw_input},
+                ],
+                max_tokens=4096,
+                temperature=0.4,
+                structured_json=False,
+                thinking_enabled=runtime_config.llm_thinking_enabled,
+                reasoning_effort=runtime_config.llm_reasoning_effort,
+            )
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     f"{runtime_config.llm_base_url}/chat/completions",
                     headers={
                         "Authorization": f"Bearer {runtime_config.llm_api_key}",
                         "Content-Type": "application/json",
                     },
-                    json={
-                        "model": runtime_config.llm_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": raw_input},
-                        ],
-                        "max_tokens": 4096,
-                        "temperature": 0.4,
-                    },
+                    json=req_payload,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -1180,6 +1245,7 @@ async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
                         "reply": reply_text,
                         "provider": "openai_compatible",
                         "model": data.get("model") or runtime_config.llm_model,
+                        "model_display_name": active_model_label,
                     }
         except Exception as exc:
             logger.warning("LLM assistant call failed (%s); using built-in reply", exc)

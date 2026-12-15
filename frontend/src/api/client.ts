@@ -115,6 +115,8 @@ export const runaApi = {
     llm_base_url: string
     llm_model: string
     llm_api_key?: string
+    llm_thinking_enabled?: boolean
+    llm_reasoning_effort?: 'low' | 'high' | 'max'
   }): Promise<SystemConfig> {
     const candidateModes =
       payload.engineType === 'builtin'
@@ -128,6 +130,12 @@ export const runaApi = {
           planner_mode: mode,
           llm_base_url: payload.llm_base_url.trim() || 'https://api.deepseek.com/v1',
           llm_model: payload.llm_model.trim() || 'deepseek-flash',
+        }
+        if (payload.llm_thinking_enabled !== undefined) {
+          body.llm_thinking_enabled = payload.llm_thinking_enabled
+        }
+        if (payload.llm_reasoning_effort !== undefined) {
+          body.llm_reasoning_effort = payload.llm_reasoning_effort
         }
         if (payload.engineType === 'builtin') {
           body.llm_api_key = ''

@@ -61,6 +61,8 @@ class SystemConfigUpdateRequest(BaseModel):
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_api_key: str | None = None
+    llm_thinking_enabled: bool | None = None
+    llm_reasoning_effort: str | None = None
     default_budget_limit_cny: float | None = None
     single_order_limit_cny: float | None = None
     approval_ttl_seconds: int | None = None

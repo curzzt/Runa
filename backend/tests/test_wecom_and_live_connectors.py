@@ -511,3 +511,54 @@ async def test_wechat_compact_formatter_textcard_and_png_renderer(live_client: A
     finally:
         settings.runa_public_base_url = old_base
 
+
+async def test_deepseek_v4_1_flash_payload_and_config_hot_update(live_client: AsyncClient) -> None:
+    from app.core.planner import _build_chat_completion_payload
+
+    # 1. Structured JSON planning disables thinking for low-latency deterministic JSON
+    plan_body = _build_chat_completion_payload(
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com/v1",
+        messages=[{"role": "user", "content": "输出 JSON"}],
+        max_tokens=2048,
+        temperature=0.1,
+        structured_json=True,
+    )
+    assert plan_body["model"] == "deepseek-flash"
+    assert plan_body["thinking"] == {"type": "disabled"}
+    assert plan_body["response_format"] == {"type": "json_object"}
+    assert plan_body["temperature"] == 0.1
+    assert "reasoning_effort" not in plan_body
+
+    # 2. General assistant with thinking enabled sets reasoning_effort and omits ignored temperature
+    chat_body = _build_chat_completion_payload(
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com/v1",
+        messages=[{"role": "user", "content": "帮我规划一次出行"}],
+        max_tokens=4096,
+        temperature=0.5,
+        structured_json=False,
+        thinking_enabled=True,
+        reasoning_effort="max",
+    )
+    assert chat_body["thinking"] == {"type": "enabled"}
+    assert chat_body["reasoning_effort"] == "max"
+    assert "temperature" not in chat_body
+
+    # 3. Runtime config API hot-updates thinking mode & reasoning_effort and exposes display name
+    r_upd = await live_client.put(
+        "/api/v1/system/config",
+        json={
+            "llm_model": "deepseek-flash",
+            "llm_thinking_enabled": True,
+            "llm_reasoning_effort": "max",
+        },
+    )
+    assert r_upd.status_code == 200
+    cfg = r_upd.json()
+    assert cfg["llm_model"] == "deepseek-flash"
+    assert cfg["llm_model_display_name"] == "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"
+    assert cfg["llm_thinking_enabled"] is True
+    assert cfg["llm_reasoning_effort"] == "max"
+
+

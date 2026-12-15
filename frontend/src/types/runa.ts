@@ -377,6 +377,9 @@ export interface SystemConfig {
   effective_planner?: string
   llm_base_url: string
   llm_model: string
+  llm_model_display_name?: string
+  llm_thinking_enabled?: boolean
+  llm_reasoning_effort?: 'low' | 'high' | 'max' | string
   llm_api_key_configured: boolean
   llm_api_key_masked?: string | null
   default_budget_limit_cny?: number | string

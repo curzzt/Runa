@@ -78,6 +78,9 @@ async def get_system_health() -> dict[str, Any]:
                 "configured_mode": runtime_config.planner_mode,
                 "fallback_ready": True,
                 "model": runtime_config.llm_model,
+                "model_display_name": runtime_config.llm_model_display_name,
+                "thinking_enabled": runtime_config.llm_thinking_enabled,
+                "reasoning_effort": runtime_config.llm_reasoning_effort,
             },
             "playwright": _playwright_health(),
             "travel_connectors": {

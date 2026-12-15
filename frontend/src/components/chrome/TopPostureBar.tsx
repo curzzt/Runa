@@ -106,8 +106,13 @@ export function TopPostureBar({
       !['fallback', 'builtin', 'deterministic'].includes(
         (config?.planner_mode ?? '').toLowerCase(),
       ))
+  const rawModel = config?.llm_model || llmComp?.model || ''
   const llmDetail = isOpenAiActive
-    ? `${config?.llm_model || llmComp?.model || '云端模型'}`
+    ? rawModel === 'deepseek-flash'
+      ? 'V4.1-Flash-1214'
+      : rawModel === 'deepseek-v4-pro'
+        ? 'V4-Pro-0813'
+        : rawModel || '云端模型'
     : '内置引擎'
 
   return (

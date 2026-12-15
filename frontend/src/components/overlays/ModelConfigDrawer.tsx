@@ -10,6 +10,8 @@ interface ModelConfigDrawerProps {
     llm_base_url: string
     llm_model: string
     llm_api_key?: string
+    llm_thinking_enabled?: boolean
+    llm_reasoning_effort?: 'low' | 'high' | 'max'
   }) => Promise<void>
   onProbeHealth: () => Promise<boolean>
   onClose: () => void
@@ -47,6 +49,13 @@ function ModelConfigDrawerPanel({
   const [modelName, setModelName] = useState(
     () => config?.llm_model || 'deepseek-flash',
   )
+  const [thinkingEnabled, setThinkingEnabled] = useState<boolean>(
+    () => config?.llm_thinking_enabled ?? true,
+  )
+  const [reasoningEffort, setReasoningEffort] = useState<'low' | 'high' | 'max'>(() => {
+    const raw = (config?.llm_reasoning_effort || 'high').toLowerCase()
+    return raw === 'low' || raw === 'max' ? raw : 'high'
+  })
   const [apiKey, setApiKey] = useState('')
   const [saving, setSaving] = useState(false)
   const [probing, setProbing] = useState(false)
@@ -84,6 +93,8 @@ function ModelConfigDrawerPanel({
         llm_base_url: baseUrl,
         llm_model: modelName,
         llm_api_key: apiKey,
+        llm_thinking_enabled: thinkingEnabled,
+        llm_reasoning_effort: reasoningEffort,
       })
       onClose()
     } finally {
@@ -109,7 +120,7 @@ function ModelConfigDrawerPanel({
           <div>
             <h2 className="text-view-title">可替换模型引擎与运行时配置</h2>
             <p className="text-meta">
-              默认接入最新 DeepSeek V4.1 Flash（deepseek-flash），零单一模型锁定
+              默认接入最新 DeepSeek-V4.1-Flash-1214（deepseek-flash），支持思考强度热切换
             </p>
           </div>
           <button
@@ -164,7 +175,7 @@ function ModelConfigDrawerPanel({
                 {engineType === 'openai' && <CheckCircle2 size={15} className="ink-jade" />}
               </div>
               <span className="text-meta">
-                默认预填 DeepSeek-V4.1-Flash-1214（deepseek-flash），支持一键切换 deepseek-v4-pro、通义千问或 OpenAI。
+                默认接入 2026-12-14 最新 DeepSeek-V4.1-Flash-1214（deepseek-flash，1M 上下文 · 原生思考模式），可一键切换 deepseek-v4-pro。
               </span>
             </button>
           </div>
@@ -178,9 +189,11 @@ function ModelConfigDrawerPanel({
                   setEngineType('openai')
                   setBaseUrl('https://api.deepseek.com/v1')
                   setModelName('deepseek-flash')
+                  setThinkingEnabled(true)
+                  setReasoningEffort('high')
                 }}
               >
-                DeepSeek V4.1 Flash（最新推荐）
+                DeepSeek-V4.1-Flash-1214（最新）
               </button>
               <button
                 type="button"
@@ -189,9 +202,11 @@ function ModelConfigDrawerPanel({
                   setEngineType('openai')
                   setBaseUrl('https://api.deepseek.com/v1')
                   setModelName('deepseek-v4-pro')
+                  setThinkingEnabled(true)
+                  setReasoningEffort('max')
                 }}
               >
-                DeepSeek V4 Pro（深度推理）
+                DeepSeek-V4-Pro-0813（深度推理）
               </button>
             </div>
 
@@ -229,7 +244,7 @@ function ModelConfigDrawerPanel({
 
             <div className="form-field">
               <label className="form-label" htmlFor="input-llm-model-name">
-                模型名称
+                模型名称（API Model ID）
               </label>
               <input
                 id="input-llm-model-name"
@@ -239,6 +254,32 @@ function ModelConfigDrawerPanel({
                 value={modelName}
                 onChange={(e) => setModelName(e.target.value)}
               />
+            </div>
+
+            <div className="form-field">
+              <label className="form-label">
+                DeepSeek 思考模式与推理强度（规划槽位提取自动使用极速 JSON 模式）
+              </label>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${thinkingEnabled ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setThinkingEnabled((prev) => !prev)}
+                >
+                  {thinkingEnabled ? '思考模式：已开启' : '思考模式：已关闭'}
+                </button>
+                {thinkingEnabled &&
+                  (['low', 'high', 'max'] as const).map((level) => (
+                    <button
+                      key={level}
+                      type="button"
+                      className={`btn btn-sm ${reasoningEffort === level ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => setReasoningEffort(level)}
+                    >
+                      {level === 'low' ? '轻度 low' : level === 'high' ? '标准 high' : '深度 max'}
+                    </button>
+                  ))}
+              </div>
             </div>
           </div>
 

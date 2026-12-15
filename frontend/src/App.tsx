@@ -787,6 +787,8 @@ export function App() {
     llm_base_url: string
     llm_model: string
     llm_api_key?: string
+    llm_thinking_enabled?: boolean
+    llm_reasoning_effort?: 'low' | 'high' | 'max'
   }) => {
     try {
       const updated = await runaApi.updateConfig(payload)
@@ -796,7 +798,7 @@ export function App() {
       pushToast(
         payload.engineType === 'builtin'
           ? '已切换为内置确定性智能引擎（零外部密钥开箱即用）'
-          : `已应用 OpenAI 兼容模型配置 (${updated.llm_model})`,
+          : `已应用模型配置：${updated.llm_model_display_name || updated.llm_model}`,
       )
     } catch (err) {
       pushToast(formatError(err), 'error')

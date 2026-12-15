@@ -53,7 +53,7 @@ class Settings(BaseSettings):
         alias="XXL_JOB_EXECUTOR_URL",
     )
 
-    # Pluggable LLM Planner (DeepSeek V4.1 Flash latest default + OpenAI-Compatible + Deterministic Fallback)
+    # Pluggable LLM Planner (DeepSeek-V4.1-Flash-1214 latest default + OpenAI-Compatible + Deterministic Fallback)
     planner_mode: str = Field(default="auto", alias="PLANNER_MODE")
     openai_base_url: str = Field(
         default="https://api.deepseek.com/v1",
@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     openai_model: str = Field(
         default="deepseek-flash",
         validation_alias=AliasChoices("DEEPSEEK_MODEL", "OPENAI_MODEL", "LLM_MODEL"),
+    )
+    llm_thinking_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("DEEPSEEK_THINKING_ENABLED", "LLM_THINKING_ENABLED"),
+    )
+    llm_reasoning_effort: str = Field(
+        default="high",
+        validation_alias=AliasChoices("DEEPSEEK_REASONING_EFFORT", "LLM_REASONING_EFFORT"),
     )
 
     # Sentinel Security, Static Hosting & WeChat / OpenClaw Gateway
@@ -149,6 +157,9 @@ class RuntimeConfigManager:
         self.llm_base_url: str = base.openai_base_url
         self.llm_model: str = base.openai_model
         self.llm_api_key: str = base.openai_api_key
+        self.llm_thinking_enabled: bool = base.llm_thinking_enabled
+        effort = (base.llm_reasoning_effort or "high").strip().lower()
+        self.llm_reasoning_effort: str = effort if effort in ("low", "high", "max") else "high"
         self.default_budget_limit_cny: Decimal = base.default_budget_limit_cny
         self.single_order_limit_cny: Decimal = base.single_order_limit_cny
         self.approval_ttl_seconds: int = base.approval_ttl_seconds
@@ -195,15 +206,30 @@ class RuntimeConfigManager:
     def llm_api_key_masked(self) -> str | None:
         return _mask_secret(self.llm_api_key)
 
+    @property
+    def llm_model_display_name(self) -> str:
+        m = (self.llm_model or "").strip().lower()
+        if m == "deepseek-flash":
+            return "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"
+        if m == "deepseek-v4-pro":
+            return "DeepSeek-V4-Pro-0813 (deepseek-v4-pro)"
+        return self.llm_model
+
     def update(self, updates: dict[str, Any]) -> dict[str, Any]:
         if "planner_mode" in updates and updates["planner_mode"] is not None:
             self.planner_mode = str(updates["planner_mode"])
         if "llm_base_url" in updates and updates["llm_base_url"] is not None:
             self.llm_base_url = str(updates["llm_base_url"]).rstrip("/")
         if "llm_model" in updates and updates["llm_model"] is not None:
-            self.llm_model = str(updates["llm_model"])
+            self.llm_model = str(updates["llm_model"]).strip()
         if "llm_api_key" in updates and updates["llm_api_key"] is not None:
             self.llm_api_key = str(updates["llm_api_key"]).strip()
+        if "llm_thinking_enabled" in updates and updates["llm_thinking_enabled"] is not None:
+            self.llm_thinking_enabled = bool(updates["llm_thinking_enabled"])
+        if "llm_reasoning_effort" in updates and updates["llm_reasoning_effort"] is not None:
+            effort = str(updates["llm_reasoning_effort"]).strip().lower()
+            if effort in ("low", "high", "max"):
+                self.llm_reasoning_effort = effort
         if (
             "default_budget_limit_cny" in updates
             and updates["default_budget_limit_cny"] is not None
@@ -289,6 +315,9 @@ class RuntimeConfigManager:
             "effective_planner": self.effective_planner,
             "llm_base_url": self.llm_base_url,
             "llm_model": self.llm_model,
+            "llm_model_display_name": self.llm_model_display_name,
+            "llm_thinking_enabled": self.llm_thinking_enabled,
+            "llm_reasoning_effort": self.llm_reasoning_effort,
             "llm_api_key_configured": self.llm_api_key_configured,
             "llm_api_key_masked": self.llm_api_key_masked,
             "default_budget_limit_cny": float(self.default_budget_limit_cny),
