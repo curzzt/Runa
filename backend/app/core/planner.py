@@ -1483,8 +1483,12 @@ async def generate_execution_plan(
     return base_plan
 
 
-async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
-    """Generate a natural Chinese final conclusion via DeepSeek-V4.1-Flash-1214 in Xiaohongshu Diandian AI style."""
+async def generate_assistant_reply(
+    raw_input: str,
+    *,
+    on_delta: Any | None = None,
+) -> dict[str, Any]:
+    """Generate a natural Chinese final conclusion via DeepSeek-V4.1-Flash-1214 in Xiaohongshu Diandian AI style (with optional live token streaming)."""
     if runtime_config.effective_planner == "openai_compatible":
         try:
             active_model_label = runtime_config.llm_model_display_name
@@ -1516,36 +1520,89 @@ async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
                 thinking_enabled=runtime_config.llm_thinking_enabled,
                 reasoning_effort=runtime_config.llm_reasoning_effort,
             )
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    f"{runtime_config.llm_base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {runtime_config.llm_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=req_payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                msg_obj = data["choices"][0]["message"]
-                reply_text = (msg_obj.get("content") or "").strip()
-                if not reply_text:
-                    reply_text = (msg_obj.get("reasoning_content") or "").strip()
+            headers = {
+                "Authorization": f"Bearer {runtime_config.llm_api_key}",
+                "Content-Type": "application/json",
+            }
+            if on_delta is not None:
+                req_payload["stream"] = True
+                chunks: list[str] = []
+                reasoning_chunks: list[str] = []
+                stream_model = runtime_config.llm_model
+                async with httpx.AsyncClient(timeout=75.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{runtime_config.llm_base_url}/chat/completions",
+                        headers=headers,
+                        json=req_payload,
+                    ) as resp:
+                        resp.raise_for_status()
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                pkt = json.loads(data_str)
+                            except Exception:
+                                continue
+                            if pkt.get("model"):
+                                stream_model = str(pkt["model"])
+                            choices = pkt.get("choices") or []
+                            if not choices:
+                                continue
+                            delta_obj = choices[0].get("delta") or {}
+                            piece = delta_obj.get("content")
+                            if isinstance(piece, str) and piece:
+                                chunks.append(piece)
+                                await on_delta(piece)
+                            elif isinstance(delta_obj.get("reasoning_content"), str):
+                                reasoning_chunks.append(delta_obj["reasoning_content"])
+                reply_text = "".join(chunks).strip()
+                if not reply_text and reasoning_chunks:
+                    reply_text = "".join(reasoning_chunks).strip()
+                    await on_delta(reply_text)
                 if reply_text:
                     return {
                         "reply": reply_text,
                         "provider": "openai_compatible",
-                        "model": data.get("model") or runtime_config.llm_model,
+                        "model": stream_model,
                         "model_display_name": active_model_label,
                     }
+            else:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    resp = await client.post(
+                        f"{runtime_config.llm_base_url}/chat/completions",
+                        headers=headers,
+                        json=req_payload,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    msg_obj = data["choices"][0]["message"]
+                    reply_text = (msg_obj.get("content") or "").strip()
+                    if not reply_text:
+                        reply_text = (msg_obj.get("reasoning_content") or "").strip()
+                    if reply_text:
+                        return {
+                            "reply": reply_text,
+                            "provider": "openai_compatible",
+                            "model": data.get("model") or runtime_config.llm_model,
+                            "model_display_name": active_model_label,
+                        }
         except Exception as exc:
             logger.warning("LLM assistant call failed (%s); using built-in reply", exc)
 
+    fallback_reply = (
+        f"您好！我是 Runa 个人智能体助手。针对您的请求「{raw_input[:120]}」：\n"
+        "您可以直接告诉我具体的出行路线与住宿需求、需要净读的网页链接、或机票/高铁降价监控阈值，我将在当前微信对话内一步为您输出完整可执行结论。"
+    )
+    if on_delta is not None:
+        for idx in range(0, len(fallback_reply), 12):
+            await on_delta(fallback_reply[idx : idx + 12])
     return {
-        "reply": (
-            f"您好！我是 Runa 个人智能体助手。针对您的请求「{raw_input[:120]}」：\n"
-            "您可以直接告诉我具体的出行路线与住宿需求、需要净读的网页链接、或机票/高铁降价监控阈值，我将在当前微信对话内一步为您输出完整可执行结论。"
-        ),
+        "reply": fallback_reply,
         "provider": "deterministic_smart_fallback",
         "model": "builtin-deterministic",
     }

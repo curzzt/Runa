@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -177,6 +178,7 @@ async def create_and_run_task(
     skill_id: str | None = None,
     emit_wechat_cards: bool = True,
     direct_conclusion_mode: bool | None = None,
+    on_stream_delta: Any | None = None,
 ) -> tuple[Task, ChatMessage | None, list[ChatMessage]]:
     """Create a persistent Task and drive its execution pipeline end-to-end."""
     is_wechat_channel = (source_channel or "").strip().upper() in (
@@ -319,14 +321,26 @@ async def create_and_run_task(
                 db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
             )
             outbound_msgs.extend(extra)
+            if on_stream_delta is not None and extra:
+                txt = extra[-1].content or ""
+                for idx in range(0, len(txt), 16):
+                    await on_stream_delta(txt[idx : idx + 16])
         elif task.intent_type == "TICKET_MONITOR":
             extra = await _execute_monitor_creation_pipeline(
                 db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
             )
             outbound_msgs.extend(extra)
+            if on_stream_delta is not None and extra:
+                txt = extra[-1].content or ""
+                for idx in range(0, len(txt), 16):
+                    await on_stream_delta(txt[idx : idx + 16])
         elif task.intent_type == "GENERAL_ASSISTANT":
             extra = await _execute_general_assistant_pipeline(
-                db, task, conversation_id=conversation_id, emit_wechat=emit_wechat_cards
+                db,
+                task,
+                conversation_id=conversation_id,
+                emit_wechat=emit_wechat_cards,
+                on_stream_delta=on_stream_delta,
             )
             outbound_msgs.extend(extra)
         else:
@@ -337,6 +351,7 @@ async def create_and_run_task(
                 emit_wechat=emit_wechat_cards,
                 allow_public_degrade=direct_mode,
                 direct_conclusion_mode=direct_mode,
+                on_stream_delta=on_stream_delta,
             )
             outbound_msgs.extend(extra)
 
@@ -515,6 +530,7 @@ async def _execute_general_assistant_pipeline(
     *,
     conversation_id: str,
     emit_wechat: bool,
+    on_stream_delta: Any | None = None,
 ) -> list[ChatMessage]:
     msgs: list[ChatMessage] = []
     stp_llm = _find_step(task, "deepseek_reasoning_reply")
@@ -525,7 +541,7 @@ async def _execute_general_assistant_pipeline(
         stp_llm.input_payload = {"query": task.raw_input}
         db.flush()
 
-    llm_res = await generate_assistant_reply(task.raw_input)
+    llm_res = await generate_assistant_reply(task.raw_input, on_delta=on_stream_delta)
     reply_text = _scrub_wechat_conclusion_text(
         llm_res["reply"], allow_budget=(task.budget_limit_cny is not None)
     )
@@ -1104,6 +1120,7 @@ async def _execute_travel_parity_pipeline(
     emit_wechat: bool,
     allow_public_degrade: bool = False,
     direct_conclusion_mode: bool = False,
+    on_stream_delta: Any | None = None,
 ) -> list[ChatMessage]:
     msgs: list[ChatMessage] = []
     c = dict(task.constraints_json or {})
@@ -1133,6 +1150,38 @@ async def _execute_travel_parity_pipeline(
     ai_insight = str(c.get("ai_insight") or "").strip() or None
     read_only = bool(c.get("read_only_query", False)) or direct_conclusion_mode
     eff_allow_degrade = allow_public_degrade or direct_conclusion_mode
+
+    streamed_prefix = ""
+    if direct_conclusion_mode and on_stream_delta is not None:
+        early_route = (
+            f"{origin}↔{destination}"
+            if origin
+            else (f"自驾前往{destination}" if transport_mode == "self_drive" else f"{destination}住宿")
+        )
+        early_icon = (
+            "🚗"
+            if transport_mode == "self_drive"
+            else ("🏨" if transport_mode == "hotel_only" else ("🚄" if transport_mode == "rail_only" else "✈️"))
+        )
+        early_title = (
+            (task.title or f"{early_route} 优选执行方案")
+            .replace("锁单", "优选")
+            .replace("待补充登录态/重试", "")
+            .strip()
+        )
+        early_sections = [f"{early_icon} {early_title}", "━━━━━━━━━━━━━━"]
+        if tldr_summary and not prefer_rail_only:
+            early_sections.append(f"💡 省流结论：{tldr_summary}")
+        if itinerary_plan:
+            early_sections.append(f"【🗺️ 顺路行程安排】\n{itinerary_plan}")
+        streamed_prefix = _scrub_wechat_conclusion_text(
+            "\n\n".join(s for s in early_sections if s.strip()),
+            allow_budget=(task.budget_limit_cny is not None),
+        )
+        if streamed_prefix:
+            for idx in range(0, len(streamed_prefix), 14):
+                await on_stream_delta(streamed_prefix[idx : idx + 14])
+                await asyncio.sleep(0.012)
 
     # Step 1: Live Weather Probe (if not already succeeded before human takeover)
     stp_weather = _find_step(task, "extract_and_weather")
@@ -1386,6 +1435,16 @@ async def _execute_travel_parity_pipeline(
             ai_insight=ai_insight,
             plat_cn=plat_cn,
         )
+        if on_stream_delta is not None:
+            rem = (
+                final_text[len(streamed_prefix) :]
+                if streamed_prefix and final_text.startswith(streamed_prefix)
+                else final_text
+            )
+            if rem:
+                for idx in range(0, len(rem), 16):
+                    await on_stream_delta(rem[idx : idx + 16])
+                    await asyncio.sleep(0.012)
         rec_summary_label = (
             parity.recommended_summary
             if parity.verified_quotes

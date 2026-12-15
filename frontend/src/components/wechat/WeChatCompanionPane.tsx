@@ -44,6 +44,7 @@ interface WeChatCompanionPaneProps {
   selectedTaskDetail: TaskDetail | null
   quotes: PriceQuote[]
   sending: boolean
+  streamingReplyText?: string | null
   onSendMessage: (text: string) => Promise<void>
   onTriggerScenario: (scenario: WeChatQuickScenario) => Promise<void>
 }
@@ -59,6 +60,7 @@ export function WeChatCompanionPane({
   selectedTaskDetail,
   quotes,
   sending,
+  streamingReplyText = null,
   onSendMessage,
   onTriggerScenario,
 }: WeChatCompanionPaneProps) {
@@ -80,7 +82,7 @@ export function WeChatCompanionPane({
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
-  }, [messages.length, sending, selectedTaskDetail?.status])
+  }, [messages.length, sending, streamingReplyText, selectedTaskDetail?.status])
 
   const gatewayPillInfo = useMemo(() => {
     if (gatewayMode === 'openclaw') {
@@ -833,6 +835,39 @@ export function WeChatCompanionPane({
 
           return null
         })}
+
+        {sending && streamingReplyText !== null && (
+          <div className="wx-msg-row" id="wechat-sse-stream-bubble">
+            <div className="wx-avatar wx-avatar--agent">R</div>
+            <div className="wx-bubble-col">
+              <span className="wx-msg-meta mono-tabular">
+                {streamingReplyText ? 'Runa · 正在流式输出' : '对方正在输入...'}
+              </span>
+              <div className="wx-bubble-agent" style={{ whiteSpace: 'pre-line' }}>
+                {streamingReplyText ? (
+                  <>
+                    {purifyDisplayText(streamingReplyText)}
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        display: 'inline-block',
+                        width: '6px',
+                        height: '13px',
+                        marginLeft: '3px',
+                        verticalAlign: 'text-bottom',
+                        background: 'var(--accent-jade, #0d9488)',
+                        borderRadius: '1px',
+                        opacity: 0.85,
+                      }}
+                    />
+                  </>
+                ) : (
+                  <span style={{ letterSpacing: '3px', opacity: 0.65 }}>•••</span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="wechat-composer">

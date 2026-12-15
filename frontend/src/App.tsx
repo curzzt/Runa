@@ -96,6 +96,7 @@ export function App() {
   // Cross-surface feedback state
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [sendingWeChat, setSendingWeChat] = useState(false)
+  const [streamingReplyText, setStreamingReplyText] = useState<string | null>(null)
   const [refreshingQuotes, setRefreshingQuotes] = useState(false)
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
   const [flashKey, setFlashKey] = useState<string | null>(null)
@@ -298,11 +299,24 @@ export function App() {
     faultInjection: string | null = null,
   ): Promise<string | null> => {
     setSendingWeChat(true)
+    setStreamingReplyText('')
     try {
-      const resp = await runaApi.sendWeChatMessage({
-        content,
-        fault_injection: faultInjection,
-      })
+      const resp = await runaApi.streamWeChatMessage(
+        {
+          content,
+          fault_injection: faultInjection,
+        },
+        {
+          onInbound: (inMsg) => {
+            setMessages((prev) =>
+              prev.some((m) => m.id === inMsg.id) ? prev : [...prev, inMsg],
+            )
+          },
+          onDelta: (_delta, accumulated) => {
+            setStreamingReplyText(accumulated)
+          },
+        },
+      )
       const createdTaskId = resp.task_id ?? null
       await refreshCoreData(createdTaskId)
       if (createdTaskId) {
@@ -316,6 +330,7 @@ export function App() {
       pushToast(formatError(err), 'error')
       return null
     } finally {
+      setStreamingReplyText(null)
       setSendingWeChat(false)
     }
   }
@@ -788,6 +803,7 @@ export function App() {
         selectedTaskDetail={selectedTaskDetail}
         quotes={quotesBundle.quotes}
         sending={sendingWeChat}
+        streamingReplyText={streamingReplyText}
         onSendMessage={async (txt) => {
           await handleSendWeChatMessage(txt, null)
         }}

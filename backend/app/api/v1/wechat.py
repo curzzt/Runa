@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -160,6 +163,235 @@ async def post_wechat_message(
         "task_status": task.status,
         "task": serialize_task_summary(task),
     }
+
+
+def _sse_frame(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+_SSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+@router.post("/messages/stream")
+async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingResponse:
+    """Native Server-Sent Events (SSE) streaming endpoint for WeChat dialog replies."""
+
+    async def _event_gen() -> AsyncIterator[str]:
+        with db_manager.SessionLocal() as stream_db:
+            ts = now_cst()
+            inbound = ChatMessage(
+                id=new_id("msg"),
+                conversation_id=req.conversation_id,
+                channel=req.channel,
+                direction="INBOUND",
+                sender_id=req.sender_id,
+                msg_type=req.msg_type,
+                content=req.content,
+                structured_card_json={},
+                created_at=ts,
+            )
+            stream_db.add(inbound)
+            stream_db.commit()
+
+            inbound_serialized = serialize_chat_message(inbound)
+            await ws_hub.broadcast("WECHAT_MESSAGE_NEW", inbound_serialized)
+            yield _sse_frame("inbound", {"inbound_message": inbound_serialized})
+
+            delta_queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def _on_delta(piece: str) -> None:
+                if piece:
+                    await delta_queue.put(piece)
+
+            runner = asyncio.create_task(
+                create_and_run_task(
+                    stream_db,
+                    raw_input=req.content,
+                    source_channel=req.channel,
+                    sender_id=req.sender_id,
+                    conversation_id=req.conversation_id,
+                    scenario_type=req.scenario_type,
+                    fault_injection=req.fault_injection,
+                    emit_wechat_cards=True,
+                    direct_conclusion_mode=(False if req.fault_injection else True),
+                    on_stream_delta=_on_delta,
+                )
+            )
+
+            accumulated = ""
+            while not runner.done() or not delta_queue.empty():
+                try:
+                    piece = await asyncio.wait_for(delta_queue.get(), timeout=2.0)
+                    accumulated += piece
+                    yield _sse_frame("delta", {"delta": piece, "accumulated": accumulated})
+                except asyncio.TimeoutError:
+                    yield _sse_frame("ping", {"ts": to_iso8601(now_cst())})
+
+            task, ack_msg, outbound_msgs = await runner
+            inbound.related_task_id = task.id
+            stream_db.commit()
+
+            primary_msg = outbound_msgs[-1] if outbound_msgs else None
+            final_reply = (
+                primary_msg.content
+                if primary_msg is not None
+                else str((task.result_summary_json or {}).get("final_conclusion") or accumulated)
+            )
+            if not accumulated and final_reply:
+                yield _sse_frame("delta", {"delta": final_reply, "accumulated": final_reply})
+
+            yield _sse_frame(
+                "done",
+                {
+                    "inbound_message": serialize_chat_message(inbound),
+                    "ack_message": serialize_chat_message(ack_msg) if ack_msg else None,
+                    "outbound_messages": [serialize_chat_message(m) for m in outbound_msgs],
+                    "reply_text": final_reply,
+                    "task_id": task.id,
+                    "task_status": task.status,
+                    "task": serialize_task_summary(task),
+                },
+            )
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@router.post("/openclaw/stream")
+async def openclaw_weixin_stream(
+    req: OpenClawWebhookRequest,
+    x_openclaw_token: str | None = Header(default=None, alias="X-OpenClaw-Token"),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Authenticated SSE stream for OpenClaw-Weixin bridge (drives typing keepalive & low-latency delivery)."""
+    if settings.openclaw_webhook_token and (
+        not x_openclaw_token or x_openclaw_token != settings.openclaw_webhook_token
+    ):
+        raise RunaAPIError(
+            status_code=401,
+            code="INVALID_OPENCLAW_SIGNATURE",
+            message="OpenClaw-Weixin Webhook 鉴权签名缺失或不匹配。",
+        )
+
+    allowed_users = runtime_config.wechat_allowed_users_list
+    if allowed_users and req.from_wxid not in allowed_users:
+        record_audit_log(
+            db,
+            actor="SENTINEL",
+            event_type="SENTINEL_BLOCKED",
+            decision="BLOCK",
+            severity="WARN",
+            target_resource="wechat://openclaw/stream",
+            payload={"reason": "SENDER_NOT_IN_ALLOWLIST", "from_wxid": req.from_wxid},
+        )
+        db.commit()
+        raise RunaAPIError(
+            status_code=403,
+            code="WECHAT_SENDER_NOT_ALLOWED",
+            message="该微信发送者不在 Runa 主控白名单内，已拒绝执行。",
+        )
+
+    dedup_key = f"runa:wechat:dedup:{req.external_msg_id}"
+    is_new = await redis_store.set_nx_ex(dedup_key, "1", 3600)
+    existing_msg = db.scalar(
+        select(ChatMessage).where(ChatMessage.external_msg_id == req.external_msg_id)
+    )
+    if not is_new or existing_msg is not None:
+        existing_task_id = existing_msg.related_task_id if existing_msg else None
+
+        async def _dedup_gen() -> AsyncIterator[str]:
+            yield _sse_frame(
+                "done",
+                {"accepted": True, "deduplicated": True, "task_id": existing_task_id, "reply_text": ""},
+            )
+
+        return StreamingResponse(_dedup_gen(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+    async def _oc_gen() -> AsyncIterator[str]:
+        from app.infra.wechat_formatter import format_compact_wechat_card
+
+        with db_manager.SessionLocal() as stream_db:
+            inbound = ChatMessage(
+                id=new_id("msg"),
+                conversation_id="conv_wechat_primary",
+                channel="OPENCLAW_WEIXIN",
+                direction="INBOUND",
+                sender_id=req.from_wxid,
+                msg_type="TEXT",
+                content=req.text,
+                external_msg_id=req.external_msg_id,
+                created_at=now_cst(),
+            )
+            stream_db.add(inbound)
+            stream_db.commit()
+            await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
+
+            delta_queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def _on_delta(piece: str) -> None:
+                if piece:
+                    await delta_queue.put(piece)
+
+            runner = asyncio.create_task(
+                create_and_run_task(
+                    stream_db,
+                    raw_input=req.text,
+                    source_channel="OPENCLAW_WEIXIN",
+                    sender_id=req.from_wxid,
+                    fault_injection=req.fault_injection,
+                    emit_wechat_cards=True,
+                    direct_conclusion_mode=(False if req.fault_injection else True),
+                    on_stream_delta=_on_delta,
+                )
+            )
+
+            accumulated = ""
+            while not runner.done() or not delta_queue.empty():
+                try:
+                    piece = await asyncio.wait_for(delta_queue.get(), timeout=2.0)
+                    accumulated += piece
+                    yield _sse_frame("delta", {"delta": piece, "accumulated": accumulated})
+                except asyncio.TimeoutError:
+                    yield _sse_frame("ping", {"ts": to_iso8601(now_cst())})
+
+            task, ack_msg, outbound_msgs = await runner
+            inbound.related_task_id = task.id
+            stream_db.commit()
+
+            non_ack_msgs = [m for m in outbound_msgs if ack_msg is None or m.id != ack_msg.id]
+            chosen_msgs = non_ack_msgs if non_ack_msgs else outbound_msgs
+            quote_msg = next((m for m in chosen_msgs if m.msg_type == "QUOTE_CARD"), None)
+            primary_msg = quote_msg or (chosen_msgs[-1] if chosen_msgs else None)
+
+            if primary_msg is not None:
+                reply_text = format_compact_wechat_card(
+                    msg_type=primary_msg.msg_type,
+                    fallback_content=primary_msg.content,
+                    card_payload=primary_msg.structured_card_json,
+                    task_id=task.id,
+                    approval_payload=None,
+                )
+            else:
+                reply_text = _purify_wechat_reply_text(
+                    str((task.result_summary_json or {}).get("final_conclusion") or accumulated or f"已完成：{task.title}")
+                )
+
+            yield _sse_frame(
+                "done",
+                {
+                    "accepted": True,
+                    "deduplicated": False,
+                    "task_id": task.id,
+                    "task_status": task.status,
+                    "reply_text": reply_text,
+                    "deep_link_url": None,
+                },
+            )
+
+    return StreamingResponse(_oc_gen(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
 @router.post("/openclaw/webhook")

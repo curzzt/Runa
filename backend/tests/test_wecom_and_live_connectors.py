@@ -669,3 +669,88 @@ async def test_live_wechat_zero_ota_quotes_still_delivers_complete_zhoushan_fina
         assert "HUMAN_TAKEOVER_CARD" not in msg_types
 
 
+async def test_wechat_sse_streaming_endpoints(live_client: AsyncClient) -> None:
+    """Both /api/v1/wechat/messages/stream and /api/v1/wechat/openclaw/stream emit real SSE delta & done frames."""
+    import json
+
+    mock_weather = {
+        "destination": "舟山",
+        "temperature_c": 8.0,
+        "condition": "晴朗",
+        "wind_kmh": 12.0,
+        "source": "Open-Meteo Live API",
+        "summary": "舟山实时天气：晴朗，8.0°C",
+    }
+
+    with (
+        patch(
+            "app.executors.live_connectors.collect_live_multi_platform_quotes",
+            new=AsyncMock(return_value=([], [], None)),
+        ),
+        patch(
+            "app.core.orchestrator.probe_destination_weather",
+            new=AsyncMock(return_value=mock_weather),
+        ),
+        patch(
+            "app.infra.wecom_client.wecom_client.push_runa_outbound_message",
+            new=AsyncMock(return_value={"sent": True}),
+        ),
+    ):
+        async with live_client.stream(
+            "POST",
+            "/api/v1/wechat/messages/stream",
+            json={
+                "sender_id": "wxid_runa_owner_01",
+                "content": "12月31日自驾去舟山码头住一晚，优先亚朵，1月1日去庙子湖岛住民宿，1月2日返程",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            assert resp.headers.get("x-accel-buffering") == "no"
+            raw_body = (await resp.aread()).decode("utf-8")
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        for block in raw_body.strip().split("\n\n"):
+            ev_name = "message"
+            data_str = ""
+            for ln in block.splitlines():
+                if ln.startswith("event:"):
+                    ev_name = ln[6:].strip()
+                elif ln.startswith("data:"):
+                    data_str = ln[5:].strip()
+            if data_str:
+                events.append((ev_name, json.loads(data_str)))
+
+        ev_names = [e[0] for e in events]
+        assert "inbound" in ev_names
+        assert ev_names.count("delta") >= 3
+        assert ev_names[-1] == "done"
+        done_data = events[-1][1]
+        assert done_data["task_status"] == "SUCCEEDED"
+        assert "推荐理由" in done_data["reply_text"]
+        assert "备选方案" in done_data["reply_text"]
+
+        # OpenClaw SSE stream endpoint
+        headers: dict[str, str] = {}
+        if settings.openclaw_webhook_token:
+            headers["X-OpenClaw-Token"] = settings.openclaw_webhook_token
+
+        async with live_client.stream(
+            "POST",
+            "/api/v1/wechat/openclaw/stream",
+            headers=headers,
+            json={
+                "external_msg_id": "oc_sse_test_01",
+                "from_wxid": "wxid_runa_owner_01",
+                "text": "你好 Runa，用一句话介绍自己",
+            },
+        ) as oc_resp:
+            assert oc_resp.status_code == 200
+            assert oc_resp.headers["content-type"].startswith("text/event-stream")
+            oc_raw = (await oc_resp.aread()).decode("utf-8")
+
+        assert "event: delta" in oc_raw
+        assert "event: done" in oc_raw
+
+
+

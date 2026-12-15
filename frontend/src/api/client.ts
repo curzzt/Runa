@@ -185,6 +185,114 @@ export const runaApi = {
     })
   },
 
+  async streamWeChatMessage(
+    payload: {
+      content: string
+      sender_id?: string
+      msg_type?: string
+      fault_injection?: string | null
+    },
+    handlers?: {
+      onInbound?: (msg: ChatMessage) => void
+      onDelta?: (delta: string, accumulated: string) => void
+    },
+  ): Promise<{
+    inbound_message?: ChatMessage
+    outbound_messages?: ChatMessage[]
+    reply_text?: string
+    task_id?: string | null
+    task_status?: string | null
+  }> {
+    const res = await fetch('/api/v1/wechat/messages/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        sender_id: payload.sender_id ?? 'wxid_runa_owner_01',
+        msg_type: payload.msg_type ?? 'TEXT',
+        content: payload.content,
+        fault_injection: payload.fault_injection ?? null,
+      }),
+    })
+
+    if (!res.ok || !res.body) {
+      return this.sendWeChatMessage(payload)
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let donePayload: {
+      inbound_message?: ChatMessage
+      outbound_messages?: ChatMessage[]
+      reply_text?: string
+      task_id?: string | null
+      task_status?: string | null
+    } = {}
+
+    const processFrame = (rawFrame: string) => {
+      const lines = rawFrame.split(/\r?\n/)
+      let eventName = 'message'
+      const dataLines: string[] = []
+      for (const ln of lines) {
+        if (ln.startsWith('event:')) {
+          eventName = ln.slice(6).trim()
+        } else if (ln.startsWith('data:')) {
+          dataLines.push(ln.slice(5).trim())
+        }
+      }
+      if (dataLines.length === 0) return
+      try {
+        const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>
+        if (eventName === 'inbound' && isRecord(parsed.inbound_message)) {
+          handlers?.onInbound?.(parsed.inbound_message as unknown as ChatMessage)
+        } else if (eventName === 'delta') {
+          const d = typeof parsed.delta === 'string' ? parsed.delta : ''
+          const acc = typeof parsed.accumulated === 'string' ? parsed.accumulated : ''
+          handlers?.onDelta?.(d, acc)
+        } else if (eventName === 'done') {
+          donePayload = {
+            inbound_message: isRecord(parsed.inbound_message)
+              ? (parsed.inbound_message as unknown as ChatMessage)
+              : undefined,
+            outbound_messages: Array.isArray(parsed.outbound_messages)
+              ? (parsed.outbound_messages as ChatMessage[])
+              : undefined,
+            reply_text:
+              typeof parsed.reply_text === 'string' ? parsed.reply_text : undefined,
+            task_id:
+              typeof parsed.task_id === 'string' ? parsed.task_id : null,
+            task_status:
+              typeof parsed.task_status === 'string' ? parsed.task_status : null,
+          }
+        }
+      } catch {
+        // Ignore malformed SSE comment/heartbeat frames
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let sepIdx = buffer.indexOf('\n\n')
+      while (sepIdx !== -1) {
+        const frame = buffer.slice(0, sepIdx).trim()
+        buffer = buffer.slice(sepIdx + 2)
+        if (frame) processFrame(frame)
+        sepIdx = buffer.indexOf('\n\n')
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim()) {
+      processFrame(buffer.trim())
+    }
+
+    return donePayload
+  },
+
   async getWeChatPairing(): Promise<WeChatPairingStatus> {
     return requestJson<WeChatPairingStatus>('/api/v1/wechat/pairing')
   },
