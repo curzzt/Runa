@@ -484,3 +484,47 @@ export interface AuthTokenResponse {
   account: AccountProfile
 }
 
+export interface MemoryItem {
+  id: string
+  key: string
+  category?: string
+  content: string
+  updated_at?: string
+}
+
+export interface MemorySnapshot {
+  conversation_id: string
+  short_term_turn_count: number
+  short_term_message_count: number
+  max_history_messages: number
+  reset_at?: string | null
+  preferences: MemoryItem[]
+}
+
+export type MuseRoom =
+  | 'chat'
+  | 'goals'
+  | 'library'
+  | 'ideas'
+  | 'feed'
+  | 'sentinel'
+
+export type MusePersonaId = 'marlo' | 'nova' | 'cloud' | 'aura'
+
+export interface MuseSoulConfig {
+  agentName: string
+  persona: MusePersonaId
+  tone: 'warm' | 'concise' | 'executive'
+  proactivity: 'high' | 'balanced' | 'quiet'
+  bio: string
+}
+
+export interface SideChatThread {
+  id: string
+  title: string
+  conversation_id: string
+  emoji: string
+  createdAt: string
+}
+
+

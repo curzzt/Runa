@@ -7,6 +7,7 @@ import type {
   ChatMessage,
   DeviceNode,
   InjectionScanResult,
+  MemorySnapshot,
   MonitorTriggerResult,
   PriceQuote,
   QuoteComparisonGroup,
@@ -834,5 +835,38 @@ export const runaApi = {
       `/api/v1/wechat/slots/${encodeURIComponent(slotId)}`,
       { method: 'DELETE' },
     )
+  },
+
+  // --- Context Memory Management (Muse MEMORY.md) ---
+  async getWeChatMemory(conversationId?: string | null): Promise<MemorySnapshot> {
+    const params = new URLSearchParams()
+    if (conversationId) params.set('conversation_id', conversationId)
+    const qs = params.toString()
+    return requestJson<MemorySnapshot>(`/api/v1/wechat/memory${qs ? `?${qs}` : ''}`)
+  },
+
+  async saveWeChatMemory(payload: {
+    content: string
+    memory_key?: string
+    category?: 'PREFERENCE' | 'FACT'
+    conversation_id?: string | null
+  }): Promise<{ id: string; key: string; category: string; content: string; updated_at: string }> {
+    return requestJson('/api/v1/wechat/memory', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async clearWeChatMemory(options?: {
+    conversationId?: string | null
+    includePreferences?: boolean
+  }): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams()
+    if (options?.conversationId) params.set('conversation_id', options.conversationId)
+    if (options?.includePreferences) params.set('include_preferences', 'true')
+    const qs = params.toString()
+    return requestJson(`/api/v1/wechat/memory${qs ? `?${qs}` : ''}`, {
+      method: 'DELETE',
+    })
   },
 }

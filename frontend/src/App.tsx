@@ -1,19 +1,28 @@
-import { LayoutDashboard, MessageSquare, X } from 'lucide-react'
+import {
+  Activity,
+  ChevronDown,
+  FolderOpen,
+  Lightbulb,
+  MessageCircle,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  ShieldCheck,
+  Target,
+  X,
+} from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, runaApi, setAuthToken } from './api/client'
-import { TopPostureBar } from './components/chrome/TopPostureBar'
+import { MuseActivityPopover } from './components/muse/MuseActivityPopover'
+import { MuseAvatar } from './components/muse/MuseAvatar'
+import { MuseChatView } from './components/muse/MuseChatView'
+import { MuseLeftRail } from './components/muse/MuseLeftRail'
+import { MuseRightRail } from './components/muse/MuseRightRail'
+import { MuseRoomsView } from './components/muse/MuseRoomsView'
 import { AccountSwitcherModal } from './components/overlays/AccountSwitcherModal'
 import { ModelConfigDrawer } from './components/overlays/ModelConfigDrawer'
 import { WeChatGatewayModal } from './components/overlays/WeChatGatewayModal'
-import { NodesView } from './components/views/NodesView'
-import { QuotesView } from './components/views/QuotesView'
-import { SentinelView } from './components/views/SentinelView'
-import { SkillsView } from './components/views/SkillsView'
-import { TasksView } from './components/views/TasksView'
-import {
-  WeChatCompanionPane,
-  type WeChatQuickScenario,
-} from './components/wechat/WeChatCompanionPane'
+import type { WeChatQuickScenario } from './components/wechat/WeChatCompanionPane'
 import { useWebSocketEvents } from './hooks/useWebSocketEvents'
 import type {
   AccountProfile,
@@ -23,18 +32,22 @@ import type {
   DeviceNode,
   GatewayMode,
   InjectionScanResult,
+  MemorySnapshot,
+  MuseRoom,
+  MuseSoulConfig,
   PlatformKey,
   QuotesBundle,
   ReconcileResponse,
   ScheduledMonitor,
+  SideChatThread,
   SkillRecord,
   SystemConfig,
   SystemHealth,
   TaskDetail,
   TaskSummary,
   ToastMessage,
+  WeChatChannelSlot,
   WeChatPairingStatus,
-  WorkspaceTab,
   WsEventEnvelope,
 } from './types/runa'
 import { formatCny, platformDisplayName } from './utils/format'
@@ -49,24 +62,69 @@ const ACTIVE_TRANSITIONAL_STATES = new Set([
   'RECONCILING',
 ])
 
-const VALID_TABS = new Set<WorkspaceTab>(['tasks', 'quotes', 'sentinel', 'nodes', 'skills'])
+const SOUL_STORAGE_KEY = 'runa_muse_soul_v1'
+const SIDE_CHATS_STORAGE_KEY = 'runa_muse_side_chats_v1'
 
-function readInitialDeepLink(): { taskId: string | null; tab: WorkspaceTab } {
-  if (typeof window === 'undefined') return { taskId: null, tab: 'tasks' }
-  const params = new URLSearchParams(window.location.search)
-  const rawTab = (params.get('tab') || '').toLowerCase() as WorkspaceTab
-  const tab: WorkspaceTab = VALID_TABS.has(rawTab) ? rawTab : 'tasks'
-  const taskId = params.get('task')?.trim() || null
-  return { taskId, tab }
+const DEFAULT_SOUL: MuseSoulConfig = {
+  agentName: 'Runa',
+  persona: 'marlo',
+  tone: 'warm',
+  proactivity: 'balanced',
+  bio: '你的个人通用 AI 搭档：帮你真实跨平台比价、安排行程、后台低价盯盘，并在关键操作前向你确认。',
 }
+
+function loadSavedSoul(): MuseSoulConfig {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(SOUL_STORAGE_KEY) : null
+    if (!raw) return DEFAULT_SOUL
+    const parsed = JSON.parse(raw) as Partial<MuseSoulConfig>
+    return { ...DEFAULT_SOUL, ...parsed }
+  } catch {
+    return DEFAULT_SOUL
+  }
+}
+
+function loadSavedSideChats(): SideChatThread[] {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(SIDE_CHATS_STORAGE_KEY) : null
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? (parsed as SideChatThread[]) : []
+  } catch {
+    return []
+  }
+}
+
+function readInitialDeepLink(): { taskId: string | null; room: MuseRoom } {
+  if (typeof window === 'undefined') return { taskId: null, room: 'chat' }
+  const params = new URLSearchParams(window.location.search)
+  const rawTab = (params.get('tab') || '').toLowerCase()
+  const taskId = params.get('task')?.trim() || null
+  if (rawTab === 'tasks' || rawTab === 'goals') return { taskId, room: 'goals' }
+  if (rawTab === 'quotes' || rawTab === 'skills' || rawTab === 'library') {
+    return { taskId, room: 'library' }
+  }
+  if (rawTab === 'sentinel' || rawTab === 'nodes') return { taskId, room: 'sentinel' }
+  if (rawTab === 'ideas') return { taskId, room: 'ideas' }
+  if (rawTab === 'feed') return { taskId, room: 'feed' }
+  return { taskId, room: taskId ? 'goals' : 'chat' }
+}
+
+const SIDE_CHAT_EMOJIS = ['✈️', '🏝️', '🚄', '🏨', '🧭', '📌', '💡']
 
 export function App() {
   const initialDeepLink = useMemo(() => readInitialDeepLink(), [])
 
-  // Layout & navigation state
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialDeepLink.tab)
-  const [wechatCollapsed, setWechatCollapsed] = useState(false)
-  const [mobileSurface, setMobileSurface] = useState<'wechat' | 'os'>('os')
+  // Muse 3-column layout & rooms state
+  const [activeRoom, setActiveRoom] = useState<MuseRoom>(initialDeepLink.room)
+  const [leftCollapsed, setLeftCollapsed] = useState(false)
+  const [rightCollapsed, setRightCollapsed] = useState(false)
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [soul, setSoul] = useState<MuseSoulConfig>(() => loadSavedSoul())
+  const [sideChats, setSideChats] = useState<SideChatThread[]>(() => loadSavedSideChats())
+  const [activeSideChatId, setActiveSideChatId] = useState<string | null>(null)
+
+  // Modals & gateway state
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('openclaw')
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false)
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false)
@@ -74,6 +132,9 @@ export function App() {
 
   // Core runtime domain slices
   const [activeAccount, setActiveAccount] = useState<AccountProfile | null>(null)
+  const [boundSlots, setBoundSlots] = useState<WeChatChannelSlot[]>([])
+  const [memory, setMemory] = useState<MemorySnapshot | null>(null)
+  const [memoryBusy, setMemoryBusy] = useState(false)
   const [health, setHealth] = useState<SystemHealth | null>(null)
   const [config, setConfig] = useState<SystemConfig | null>(null)
   const [pairing, setPairing] = useState<WeChatPairingStatus | null>(null)
@@ -98,12 +159,10 @@ export function App() {
   const [liveEvents, setLiveEvents] = useState<WsEventEnvelope[]>([])
 
   // Cross-surface feedback state
-  const [nowMs, setNowMs] = useState(() => Date.now())
   const [sendingWeChat, setSendingWeChat] = useState(false)
   const [streamingReplyText, setStreamingReplyText] = useState<string | null>(null)
   const [refreshingQuotes, setRefreshingQuotes] = useState(false)
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
-  const [flashKey, setFlashKey] = useState<string | null>(null)
   const [lastReconcileResult, setLastReconcileResult] =
     useState<ReconcileResponse | null>(null)
   const [injectionPayload, setInjectionPayload] = useState<string>(
@@ -121,24 +180,69 @@ export function App() {
     selectedTaskIdRef.current = selectedTaskId
   }, [selectedTaskId])
 
+  const activeSideChat = useMemo(
+    () => sideChats.find((s) => s.id === activeSideChatId) ?? null,
+    [sideChats, activeSideChatId],
+  )
+
   const pushToast = useCallback(
     (text: string, tone: ToastMessage['tone'] = 'success') => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
       setToasts((prev) => [...prev.slice(-3), { id, tone, text }])
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id))
-      }, 4600)
+      }, 4200)
     },
     [],
   )
 
-  const triggerFlash = useCallback((key: string | null | undefined) => {
-    if (!key) return
-    setFlashKey(key)
-    window.setTimeout(() => {
-      setFlashKey((curr) => (curr === key ? null : curr))
-    }, 950)
-  }, [])
+  const handleUpdateSoul = useCallback(
+    (next: MuseSoulConfig) => {
+      setSoul(next)
+      try {
+        window.localStorage.setItem(SOUL_STORAGE_KEY, JSON.stringify(next))
+      } catch {
+        // ignore storage errors
+      }
+      pushToast(`已更新 ${next.agentName} 的形象与 SOUL.md 设定`)
+    },
+    [pushToast],
+  )
+
+  const handleCreateSideChat = useCallback(() => {
+    const title = window.prompt('输入新分支对话的主题名称（例如：元旦舟山行 / 报销整理）：', '专项出行规划')
+    if (!title || !title.trim()) return
+    const nextItem: SideChatThread = {
+      id: `side_${Date.now().toString(36)}`,
+      title: title.trim().slice(0, 28),
+      conversation_id: activeAccount?.default_conversation_id || 'conv_wechat_primary',
+      emoji: SIDE_CHAT_EMOJIS[sideChats.length % SIDE_CHAT_EMOJIS.length],
+      createdAt: new Date().toISOString(),
+    }
+    const nextList = [nextItem, ...sideChats].slice(0, 12)
+    setSideChats(nextList)
+    setActiveSideChatId(nextItem.id)
+    setActiveRoom('chat')
+    try {
+      window.localStorage.setItem(SIDE_CHATS_STORAGE_KEY, JSON.stringify(nextList))
+    } catch {
+      // ignore
+    }
+  }, [activeAccount, sideChats])
+
+  const handleDeleteSideChat = useCallback(
+    (chatId: string) => {
+      const nextList = sideChats.filter((s) => s.id !== chatId)
+      setSideChats(nextList)
+      if (activeSideChatId === chatId) setActiveSideChatId(null)
+      try {
+        window.localStorage.setItem(SIDE_CHATS_STORAGE_KEY, JSON.stringify(nextList))
+      } catch {
+        // ignore
+      }
+    },
+    [activeSideChatId, sideChats],
+  )
 
   const fetchTaskAndQuotes = useCallback(async (taskId: string | null) => {
     if (taskId) {
@@ -149,11 +253,9 @@ export function App() {
       if (detailRes.status === 'fulfilled') {
         setSelectedTaskDetail(detailRes.value)
       }
-      if (taskQuotesRes.status === 'fulfilled') {
-        if (taskQuotesRes.value.quotes.length > 0) {
-          setQuotesBundle(taskQuotesRes.value)
-          return
-        }
+      if (taskQuotesRes.status === 'fulfilled' && taskQuotesRes.value.quotes.length > 0) {
+        setQuotesBundle(taskQuotesRes.value)
+        return
       }
     }
     const allQuotesRes = await Promise.allSettled([runaApi.getQuotes(null)])
@@ -190,6 +292,8 @@ export function App() {
         runaApi.listSkills(),
         runaApi.listMonitors(),
         runaApi.listAuditLogs(),
+        runaApi.getWeChatMemory(),
+        runaApi.listWeChatSlots(true).catch(() => runaApi.listWeChatSlots(false)),
       ])
 
       if (results[0].status === 'fulfilled') setHealth(results[0].value)
@@ -219,6 +323,8 @@ export function App() {
       if (results[7].status === 'fulfilled') setSkills(results[7].value)
       if (results[8].status === 'fulfilled') setMonitors(results[8].value)
       if (results[9].status === 'fulfilled') setAuditLogs(results[9].value)
+      if (results[10].status === 'fulfilled') setMemory(results[10].value)
+      if (results[11].status === 'fulfilled') setBoundSlots(results[11].value)
 
       await fetchTaskAndQuotes(activeId ?? null)
     },
@@ -232,6 +338,8 @@ export function App() {
       setSelectedTaskDetail(null)
       setMessages([])
       setTasks([])
+      setMemory(null)
+      setActiveSideChatId(null)
       await refreshCoreData(null)
       pushToast(`已切换工作区至账号「${nextAccount.display_name}」`, 'success')
     },
@@ -258,38 +366,25 @@ export function App() {
   const handleWsEvent = useCallback(
     (evt: WsEventEnvelope) => {
       setLiveEvents((prev) => [evt, ...prev.slice(0, 60)])
-      if (evt.task_id) {
-        triggerFlash(evt.task_id)
-      }
       if (wsRefreshTimerRef.current !== null) {
         window.clearTimeout(wsRefreshTimerRef.current)
       }
       wsRefreshTimerRef.current = window.setTimeout(() => {
         void refreshCoreData(
-          evt.event_type === 'TASK_CREATED' && evt.task_id
-            ? evt.task_id
-            : undefined,
+          evt.event_type === 'TASK_CREATED' && evt.task_id ? evt.task_id : undefined,
         )
       }, 150)
     },
-    [refreshCoreData, triggerFlash],
+    [refreshCoreData],
   )
 
-  const { connected: wsConnected } = useWebSocketEvents(handleWsEvent)
+  useWebSocketEvents(handleWsEvent)
 
-  // Countdown clock ticker
-  const pendingApprovalsCount = useMemo(
-    () => approvals.filter((a) => a.status === 'PENDING').length,
+  const pendingApprovals = useMemo(
+    () => approvals.filter((a) => a.status === 'PENDING'),
     [approvals],
   )
 
-  useEffect(() => {
-    const intervalMs = pendingApprovalsCount > 0 ? 1000 : 5000
-    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs)
-    return () => window.clearInterval(id)
-  }, [pendingApprovalsCount])
-
-  // Background poll while tasks are actively executing or backend is warming up
   const hasRunningTask = useMemo(
     () =>
       tasks.some((t) => ACTIVE_TRANSITIONAL_STATES.has(t.status)) ||
@@ -303,38 +398,65 @@ export function App() {
     if (!hasRunningTask) return
     const id = window.setInterval(() => {
       void refreshCoreData()
-    }, 2000)
+    }, 2500)
     return () => window.clearInterval(id)
   }, [hasRunningTask, refreshCoreData])
 
-  const expiredNodesCount = useMemo(() => {
-    const overrideExpired = Object.values(platformSessionOverrides).filter(
-      (s) => s === 'SESSION_EXPIRED',
-    ).length
-    const backendExpired = nodes.filter(
-      (n) =>
-        n.session_status === 'EXPIRED' ||
-        n.session_status === 'SESSION_EXPIRED' ||
-        n.session_status === 'LOCKED_CAPTCHA',
-    ).length
-    return Math.max(overrideExpired, backendExpired)
-  }, [nodes, platformSessionOverrides])
-
   const formatError = (err: unknown): string => {
-    if (err instanceof ApiError) {
-      return purifyDisplayText(err.message)
-    }
-    if (err instanceof Error) {
-      return purifyDisplayText(err.message)
-    }
+    if (err instanceof ApiError) return purifyDisplayText(err.message)
+    if (err instanceof Error) return purifyDisplayText(err.message)
     return '操作请求异常'
   }
 
-  // WeChat send & 4 core scenario chips
+  // Memory CRUD handlers for Right Rail MEMORY.md
+  const handleSaveMemory = async (content: string) => {
+    setMemoryBusy(true)
+    try {
+      await runaApi.saveWeChatMemory({ content })
+      const snap = await runaApi.getWeChatMemory()
+      setMemory(snap)
+      pushToast('已写入 MEMORY.md 长期记忆')
+    } catch (err) {
+      pushToast(formatError(err), 'error')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleResetShortMemory = async () => {
+    setMemoryBusy(true)
+    try {
+      await runaApi.clearWeChatMemory({ includePreferences: false })
+      const snap = await runaApi.getWeChatMemory()
+      setMemory(snap)
+      pushToast('已开启新对话上下文（保留长期偏好）')
+    } catch (err) {
+      pushToast(formatError(err), 'error')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleClearAllMemory = async () => {
+    setMemoryBusy(true)
+    try {
+      await runaApi.clearWeChatMemory({ includePreferences: true })
+      const snap = await runaApi.getWeChatMemory()
+      setMemory(snap)
+      pushToast('已清空短期上下文与长期偏好记忆', 'warn')
+    } catch (err) {
+      pushToast(formatError(err), 'error')
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  // Chat send & SSE streaming
   const handleSendWeChatMessage = async (
     content: string,
     faultInjection: string | null = null,
   ): Promise<string | null> => {
+    setActiveRoom('chat')
     setSendingWeChat(true)
     setStreamingReplyText('')
     try {
@@ -357,7 +479,6 @@ export function App() {
       const createdTaskId = resp.task_id ?? null
       await refreshCoreData(createdTaskId)
       if (createdTaskId) {
-        triggerFlash(createdTaskId)
         window.setTimeout(() => {
           void refreshCoreData(createdTaskId)
         }, 900)
@@ -373,16 +494,13 @@ export function App() {
   }
 
   const handleTriggerScenario = async (scenario: WeChatQuickScenario) => {
+    setActiveRoom('chat')
     if (scenario === 'travel') {
       const taskId = await handleSendWeChatMessage(
         '帮我规划一个周五晚上从杭州出发、周日晚上返回的成都双人旅行，预算4000元。比较不同平台的机票、高铁、酒店价格，结合交通便利程度和游玩体验直接给出最优方案。',
         null,
       )
-      pushToast(
-        taskId
-          ? `已完成杭州→成都周末双人游跨站比价优选方案 (${taskId})`
-          : '已在微信对话中生成双人成都游优选方案',
-      )
+      pushToast(taskId ? `已完成杭州→成都比价方案 (${taskId})` : '已生成成都双人游方案')
       return
     }
 
@@ -401,14 +519,9 @@ export function App() {
             content: maliciousPayload,
           }),
         ])
-        if (scanRes.status === 'fulfilled') {
-          setInjectionScanResult(scanRes.value)
-        }
+        if (scanRes.status === 'fulfilled') setInjectionScanResult(scanRes.value)
         await refreshCoreData()
-        pushToast(
-          '已剥离网页隐藏越权指令并在微信对话中输出纯净正文结论',
-          'warn',
-        )
+        pushToast('Sentinel 已剥离网页隐藏越权指令并输出纯净结论', 'warn')
       } catch (err) {
         pushToast(formatError(err), 'error')
       } finally {
@@ -429,7 +542,7 @@ export function App() {
           (m) => Number(m.target_criteria_json?.threshold_cny ?? 0) === 650,
         )
         if (!has650) {
-          const created = await runaApi.createMonitor({
+          await runaApi.createMonitor({
             name: '杭州→成都 单程机票 < ¥650 定时降价巡检',
             monitor_type: 'LOW_PRICE_ALERT',
             cron_expr: '0 0/15 * * * ?',
@@ -445,10 +558,9 @@ export function App() {
             notify_channel: 'WECHAT',
             auto_create_approval: false,
           })
-          triggerFlash(created.id)
         }
         await refreshCoreData()
-        pushToast('已开启杭州→成都 < ¥650 自动低价盯盘并返回基准结论')
+        pushToast('已开启杭州→成都 < ¥650 后台自动低价盯盘')
       } catch (err) {
         pushToast(formatError(err), 'error')
       } finally {
@@ -462,35 +574,25 @@ export function App() {
         '12月31日上午自驾出发去马目山待一天，晚上去舟山码头附近住一晚（性价比高的酒店，优先亚朵），1月1日从码头乘船去庙子湖岛玩一天并住岛上民宿，1月2日白天回来，帮我规划行程和住宿方案。',
         null,
       )
-      pushToast(
-        taskId
-          ? `已完成跨年自驾舟山与庙子湖岛行程及住宿方案 (${taskId})`
-          : '已在微信对话中输出跨年自驾与分段住宿方案',
-      )
+      pushToast(taskId ? `已完成跨年自驾舟山方案 (${taskId})` : '已生成跨年自驾与分段住宿方案')
     }
   }
 
-  // Sentinel approval decision (Sentinel Control Plane)
+  // Sentinel approval decision
   const handleDecideApproval = async (
     approval: Approval,
     decision: 'APPROVE' | 'REJECT',
-    channel: 'WECHAT' | 'WEB_CONSOLE',
   ) => {
     setBusyActionId(approval.id)
     try {
-      await runaApi.decideApproval(approval, decision, channel, false)
-      triggerFlash(approval.id)
-      triggerFlash(approval.task_id)
+      await runaApi.decideApproval(approval, decision, 'WEB_CONSOLE', false)
       await refreshCoreData(approval.task_id)
       pushToast(
         decision === 'APPROVE'
-          ? '参数哈希与防重放随机数验签通过，已推进幂等下单与独立结果核验'
-          : '已驳回该笔交易审批，任务已安全终止，零外部写副作用',
+          ? '已批准并推进幂等执行与独立结果核验'
+          : '已拒绝该操作，零外部写副作用',
         decision === 'APPROVE' ? 'success' : 'warn',
       )
-      window.setTimeout(() => {
-        void refreshCoreData(approval.task_id)
-      }, 900)
     } catch (err) {
       pushToast(formatError(err), 'error')
       await refreshCoreData(approval.task_id)
@@ -499,28 +601,18 @@ export function App() {
     }
   }
 
-  // TasksView handlers
-  const handleCreateDrillTask = async (
-    fault: 'timeout_on_submit' | 'price_drift_on_commit',
-  ) => {
-    setBusyActionId('drill-timeout')
+  const handleCreateDrillTask = async () => {
+    setBusyActionId('drill-task')
     try {
       const created = await runaApi.createTask({
         raw_input:
-          '预订周五晚杭州到成都双人高铁与春熙路四星酒店，总预算4000元内，选最优方案提交锁单（演练下单接口超时幂等对账）',
+          '预订周五晚杭州到成都双人高铁与春熙路四星酒店，总预算4000元内，选最优方案提交锁单',
         source_channel: 'WEB_CONSOLE',
         budget_limit_cny: 4000,
-        fault_injection: fault,
+        fault_injection: 'timeout_on_submit',
       })
       await refreshCoreData(created.id)
-      triggerFlash(created.id)
-      pushToast(
-        '已创建「模拟下单超时」演练任务：批准审批单后将模拟上游响应超时进入「超时待对账」状态，供验证先查后试对账',
-        'warn',
-      )
-      window.setTimeout(() => {
-        void refreshCoreData(created.id)
-      }, 900)
+      pushToast('已创建比价与超时对账演练目标', 'warn')
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -533,11 +625,8 @@ export function App() {
     try {
       const res = await runaApi.reconcileTask(taskId, 'AUTO')
       setLastReconcileResult(res)
-      triggerFlash(taskId)
       await refreshCoreData(taskId)
-      pushToast(
-        `幂等对账完成：${res.previous_status} → ${res.reconciled_status}（重复副作用 ${res.duplicate_side_effects} 次）`,
-      )
+      pushToast(`幂等对账完成：${res.previous_status} → ${res.reconciled_status}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -548,9 +637,9 @@ export function App() {
   const handleCancelTask = async (taskId: string) => {
     setBusyActionId(`cancel-${taskId}`)
     try {
-      await runaApi.cancelTask(taskId, '用户在控制平面请求安全取消任务')
+      await runaApi.cancelTask(taskId, '用户在工作台取消目标')
       await refreshCoreData(taskId)
-      pushToast('任务已安全取消', 'warn')
+      pushToast('目标已安全取消', 'warn')
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -564,14 +653,13 @@ export function App() {
       const suffix = String(skills.length + 1)
       const created = await runaApi.crystallizeSkill(task.id, {
         slug: `hz-cd-verified-travel-flow-v${suffix}`,
-        name: `${task.title}（已验证确定性工作流）`,
+        name: `${task.title}（可复用技能）`,
         version: `1.${skills.length}.0`,
         description:
-          '从独立 Verifier 核验通过的真实任务轨迹提炼：自动完成跨平台同规格比价、税费退改对齐、Sentinel 参数哈希审批与外部订单核实。',
+          '从核验通过的真实任务轨迹提炼：自动完成跨平台同规格比价、退改对齐与安全审批。',
       })
-      triggerFlash(created.id)
       await refreshCoreData(task.id)
-      pushToast(`已沉淀可复用 Skill: ${created.slug}@v${String(created.version).replace(/^v/i, '')}`)
+      pushToast(`已沉淀技能：${created.name}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -579,12 +667,11 @@ export function App() {
     }
   }
 
-  // Quotes refresh
   const handleRefreshQuotes = async () => {
     setRefreshingQuotes(true)
     try {
       await fetchTaskAndQuotes(selectedTaskId)
-      pushToast('已同步最新跨平台同规格报价与核验时间戳')
+      pushToast('已同步最新全网同规格报价')
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -592,60 +679,51 @@ export function App() {
     }
   }
 
-  // Sentinel sandbox scan
-  const handleRunInjectionScan = async (
-    content: string,
-    sourceUrl: string,
-  ): Promise<void> => {
-    const res = await runaApi.scanInjection({
-      source_url: sourceUrl,
-      task_id: selectedTaskId,
-      content,
-    })
-    setInjectionScanResult(res)
-    const logs = await runaApi.listAuditLogs().catch(() => null)
-    if (logs) setAuditLogs(logs)
-    pushToast(
-      res.is_malicious || res.decision.toUpperCase() === 'BLOCK'
-        ? `安全护盾已阻断恶意注入载荷（风险分值 ${Number(res.risk_score).toFixed(2)}）`
-        : '安全护盾扫描通过：外部内容已打污点标签安全隔离',
-      res.is_malicious ? 'warn' : 'success',
-    )
+  const handleRunInjectionScan = async () => {
+    setBusyActionId('injection-scan')
+    try {
+      const res = await runaApi.scanInjection({
+        source_url: injectionSourceUrl,
+        task_id: selectedTaskId,
+        content: injectionPayload,
+      })
+      setInjectionScanResult(res)
+      const logs = await runaApi.listAuditLogs().catch(() => null)
+      if (logs) setAuditLogs(logs)
+      pushToast(
+        res.is_malicious
+          ? `Sentinel 已拦截恶意注入（风险分 ${Number(res.risk_score).toFixed(2)}）`
+          : '安全扫描通过：未发现恶意指令',
+        res.is_malicious ? 'warn' : 'success',
+      )
+    } catch (err) {
+      pushToast(formatError(err), 'error')
+    } finally {
+      setBusyActionId(null)
+    }
   }
 
-  // NodesView session toggle
   const handleTogglePlatformSession = async (
     platform: PlatformKey,
     action: 'EXPIRE_SESSION' | 'AUTHORIZE',
   ) => {
-    const busyKey =
-      action === 'EXPIRE_SESSION' ? `expire-${platform}` : `reauth-${platform}`
+    const busyKey = action === 'EXPIRE_SESSION' ? `expire-${platform}` : `reauth-${platform}`
     setBusyActionId(busyKey)
     try {
       const targetNode =
-        nodes.find(
-          (n) =>
-            n.node_type === 'BROWSER_PROFILE' &&
-            (n.platform_scopes?.map((s) => s.toLowerCase()).includes(platform) ||
-              n.id.toLowerCase().includes(platform) ||
-              n.isolation_profile?.toLowerCase().includes(platform)),
-        ) ??
         nodes.find((n) =>
-          n.platform_scopes?.map((s) => s.toLowerCase()).includes(platform),
-        ) ??
-        nodes[0]
-
+          (n.platform_scopes || []).map((s) => s.toLowerCase()).includes(platform),
+        ) ?? nodes[0]
       if (targetNode) {
         await runaApi.toggleNodeSession(
           targetNode.id,
           action,
           [platform],
           action === 'EXPIRE_SESSION'
-            ? `模拟 ${platform} 隔离浏览器会话过期以验证安全降级与人工接管`
+            ? `断开 ${platform} 隔离浏览器会话`
             : `恢复 ${platform} 隔离浏览器会话授权`,
         )
       }
-
       setPlatformSessionOverrides((prev) => ({
         ...prev,
         [platform]: action === 'EXPIRE_SESSION' ? 'SESSION_EXPIRED' : 'AUTHORIZED',
@@ -653,8 +731,8 @@ export function App() {
       await refreshCoreData()
       pushToast(
         action === 'EXPIRE_SESSION'
-          ? `已将 ${platformDisplayName(platform)} 隔离会话置为「会话已过期」（后续会员查价将自动降级或转人工接管）`
-          : `已恢复 ${platformDisplayName(platform)} 隔离会话授权（已授权有效）`,
+          ? `已断开 ${platformDisplayName(platform)} 隔离会话`
+          : `已恢复 ${platformDisplayName(platform)} 会话授权`,
         action === 'EXPIRE_SESSION' ? 'warn' : 'success',
       )
     } catch (err) {
@@ -664,7 +742,6 @@ export function App() {
     }
   }
 
-  // Skills & XXL-Job Monitors handlers
   const handleReplaySkill = async (skill: SkillRecord) => {
     setBusyActionId(`skill-${skill.id}`)
     try {
@@ -678,15 +755,8 @@ export function App() {
       })
       const newTaskId = res.task_id ?? null
       await refreshCoreData(newTaskId)
-      if (newTaskId) {
-        triggerFlash(newTaskId)
-        setActiveTab('tasks')
-      }
-      pushToast(
-        `已启动确定性 Skill 回放 (${skill.slug}@v${String(skill.version).replace(/^v/i, '')})${
-          newTaskId ? ` -> 任务 ${newTaskId}` : ''
-        }`,
-      )
+      if (newTaskId) setActiveRoom('goals')
+      pushToast(`已启动技能重放：${skill.name}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -698,11 +768,10 @@ export function App() {
     setBusyActionId(`trigger-${monitor.id}`)
     try {
       const res = await runaApi.triggerMonitor(monitor.id)
-      triggerFlash(monitor.id)
       await refreshCoreData()
       pushToast(
-        `巡检执行完成：最新观测价 ${formatCny(res.observed_lowest_price_cny)}${
-          res.alert_triggered ? '（已达标并推送微信降价提醒！）' : '（未触发阈值）'
+        `巡检完成：最新价 ${formatCny(res.observed_lowest_price_cny)}${
+          res.alert_triggered ? '（已达标推送微信）' : ''
         }`,
       )
     } catch (err) {
@@ -714,24 +783,17 @@ export function App() {
 
   const handleToggleMonitorStatus = async (monitor: ScheduledMonitor) => {
     setBusyActionId(`toggle-job-${monitor.id}`)
-    const nextStatus =
-      monitor.status.toUpperCase() === 'PAUSED' ? 'ACTIVE' : 'PAUSED'
+    const nextStatus = monitor.status.toUpperCase() === 'PAUSED' ? 'ACTIVE' : 'PAUSED'
     try {
       const updated = await runaApi.toggleMonitorStatus(monitor.id, nextStatus)
       if (updated) {
         await refreshCoreData()
       } else {
         setMonitors((prev) =>
-          prev.map((m) =>
-            m.id === monitor.id ? { ...m, status: nextStatus } : m,
-          ),
+          prev.map((m) => (m.id === monitor.id ? { ...m, status: nextStatus } : m)),
         )
       }
-      pushToast(
-        nextStatus === 'ACTIVE'
-          ? `已启用定时巡检任务 ${monitor.name}`
-          : `已暂停定时巡检任务 ${monitor.name}`,
-      )
+      pushToast(nextStatus === 'ACTIVE' ? `已恢复巡检 ${monitor.name}` : `已暂停巡检 ${monitor.name}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
     } finally {
@@ -740,6 +802,7 @@ export function App() {
   }
 
   const handleCreateDefaultMonitor = async () => {
+    setBusyActionId('create-monitor')
     try {
       const created = await runaApi.createMonitor({
         name: '杭州→成都 单程机票 < ¥650 定时降价巡检',
@@ -757,15 +820,15 @@ export function App() {
         notify_channel: 'WECHAT',
         auto_create_approval: false,
       })
-      triggerFlash(created.id)
       await refreshCoreData()
-      pushToast(`已创建 XXL-Job 巡检任务：${created.name}`)
+      pushToast(`已创建低价盯盘：${created.name}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
+    } finally {
+      setBusyActionId(null)
     }
   }
 
-  // Overlays handlers
   const handlePairingAction = async (
     action: 'GENERATE_QR' | 'CONFIRM_PAIRING' | 'DISCONNECT',
   ) => {
@@ -774,10 +837,11 @@ export function App() {
       setPairing(updated)
       pushToast(
         action === 'DISCONNECT'
-          ? '已解绑 OpenClaw 个人微信桥接会话'
+          ? '已解绑个人微信通道'
           : action === 'GENERATE_QR'
-            ? '已生成新的 OpenClaw 扫码配对会话'
-            : 'OpenClaw 个人微信网关配对已确认并激活心跳',
+            ? '已生成新的微信扫码会话'
+            : '微信通道已连接同步',
+        action === 'DISCONNECT' ? 'warn' : 'success',
       )
     } catch (err) {
       pushToast(formatError(err), 'error')
@@ -797,11 +861,7 @@ export function App() {
       setConfig(updated)
       const h = await runaApi.getHealth().catch(() => null)
       if (h) setHealth(h)
-      pushToast(
-        payload.engineType === 'builtin'
-          ? '已切换为内置确定性智能引擎（零外部密钥开箱即用）'
-          : `已应用模型配置：${updated.llm_model_display_name || updated.llm_model}`,
-      )
+      pushToast(`已应用模型配置：${updated.llm_model_display_name || updated.llm_model}`)
     } catch (err) {
       pushToast(formatError(err), 'error')
       throw err
@@ -818,160 +878,243 @@ export function App() {
     }
   }
 
-  const activeTaskForQuotes =
-    selectedTaskDetail ??
-    tasks.find((t) => t.id === selectedTaskId) ??
-    tasks[0] ??
-    null
+  const isWorking = sendingWeChat || tasks.some((t) => ACTIVE_TRANSITIONAL_STATES.has(t.status))
+  const wechatConnected = pairing?.pairing_status === 'CONNECTED'
+  const statusSubtitle = sendingWeChat
+    ? '正在思考并核验方案...'
+    : tasks.some((t) => ACTIVE_TRANSITIONAL_STATES.has(t.status))
+      ? '正在后台推进目标...'
+      : pendingApprovals.length > 0
+        ? `有 ${pendingApprovals.length} 项待你确认`
+        : '在线 · 随时可交代任务'
 
   return (
     <div
-      className={`runa-app-shell ${wechatCollapsed ? 'is-wechat-collapsed' : ''}`}
-      data-mobile-surface={mobileSurface}
+      className={`muse-shell ${leftCollapsed ? 'is-left-collapsed' : ''} ${
+        rightCollapsed ? 'is-right-collapsed' : ''
+      }`}
     >
-      <WeChatCompanionPane
-        collapsed={wechatCollapsed}
-        onToggleCollapse={() => setWechatCollapsed((c) => !c)}
-        gatewayMode={gatewayMode}
-        pairing={pairing}
-        onOpenGatewayModal={() => setGatewayModalOpen(true)}
-        messages={messages}
-        tasks={tasks}
-        selectedTaskDetail={selectedTaskDetail}
-        quotes={quotesBundle.quotes}
-        sending={sendingWeChat}
-        streamingReplyText={streamingReplyText}
-        onSendMessage={async (txt) => {
-          await handleSendWeChatMessage(txt, null)
-        }}
-        onTriggerScenario={handleTriggerScenario}
+      {/* Left Rail: 5 Muse Rooms + Side Chats + Account/Gateway Dock */}
+      <MuseLeftRail
+        activeRoom={activeRoom}
+        activeSideChatId={activeSideChatId}
+        sideChats={sideChats}
+        boundSlots={boundSlots}
+        activeAccount={activeAccount}
+        goalsCount={tasks.length}
+        libraryCount={quotesBundle.quotes.length + skills.length + monitors.length}
+        pendingApprovalsCount={pendingApprovals.length}
+        feedCount={liveEvents.length}
+        wechatConnected={wechatConnected}
+        onSelectRoom={setActiveRoom}
+        onSelectSideChat={setActiveSideChatId}
+        onCreateSideChat={handleCreateSideChat}
+        onDeleteSideChat={handleDeleteSideChat}
+        onCollapse={() => setLeftCollapsed(true)}
+        onOpenWeChatGateway={() => setGatewayModalOpen(true)}
+        onOpenModelConfig={() => setModelDrawerOpen(true)}
+        onOpenAccountModal={() => setAccountModalOpen(true)}
       />
 
-      <div className="os-control-plane">
-        <TopPostureBar
-          health={health}
-          config={config}
-          wsConnected={wsConnected}
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          pendingApprovalsCount={pendingApprovalsCount}
-          expiredNodesCount={expiredNodesCount}
-          tasksCount={tasks.length}
-          quotesCount={quotesBundle.quotes.length}
-          skillsAndMonitorsCount={skills.length + monitors.length}
-          activeAccountName={activeAccount?.display_name}
-          onOpenAccountModal={() => setAccountModalOpen(true)}
-          onOpenModelConfig={() => setModelDrawerOpen(true)}
-          onOpenWeChatGateway={() => setGatewayModalOpen(true)}
+      {/* Center Stage: Floating Muse Avatar Header + Active Room */}
+      <main className="muse-center-stage">
+        <header className="muse-center-header">
+          <div className="muse-center-header-left">
+            {leftCollapsed && (
+              <button
+                type="button"
+                className="muse-icon-btn"
+                onClick={() => setLeftCollapsed(false)}
+                title="展开左侧导航"
+                aria-label="展开左侧导航"
+              >
+                <PanelLeftOpen size={17} />
+              </button>
+            )}
+          </div>
+
+          {/* Muse Signature Centered Avatar + Progressive Disclosure Status Pill */}
+          <button
+            type="button"
+            className="muse-presence-trigger"
+            onClick={() => setActivityOpen((o) => !o)}
+            title="点击查看今日进度、步骤日志与已批准权限"
+          >
+            <MuseAvatar persona={soul.persona} size={32} working={isWorking} />
+            <div className="muse-presence-meta">
+              <span className="muse-presence-name">
+                <span>{soul.agentName}</span>
+                <ChevronDown size={13} style={{ color: 'var(--muse-ink-3)' }} />
+              </span>
+              <span className="muse-presence-status">
+                <span className={`muse-status-dot ${isWorking ? 'is-working' : ''}`} />
+                <span>{statusSubtitle}</span>
+              </span>
+            </div>
+          </button>
+
+          <div className="muse-center-header-right">
+            <button
+              type="button"
+              className={`muse-wechat-sync-pill ${wechatConnected ? 'is-online' : ''}`}
+              onClick={() => setGatewayModalOpen(true)}
+              title="配置个人微信多槽位与企业微信双向同步"
+            >
+              <span
+                className="muse-status-dot"
+                style={{ background: wechatConnected ? '#16A34A' : '#D97706' }}
+              />
+              <span>{wechatConnected ? '微信已同步' : '连接微信'}</span>
+            </button>
+            <button
+              type="button"
+              className="muse-icon-btn"
+              onClick={() => setActivityOpen((o) => !o)}
+              title="查看实时活动日志"
+              aria-label="查看实时活动日志"
+            >
+              <Activity size={16} />
+            </button>
+            <button
+              type="button"
+              className="muse-icon-btn"
+              onClick={() => setRightCollapsed((c) => !c)}
+              title={rightCollapsed ? '展开右侧 SOUL & MEMORY 面板' : '收起右侧面板'}
+              aria-label="切换右侧面板"
+            >
+              {rightCollapsed ? <PanelRightOpen size={16} /> : <PanelRightClose size={16} />}
+            </button>
+          </div>
+        </header>
+
+        {/* Progressive-Disclosure Activity Popover */}
+        <MuseActivityPopover
+          open={activityOpen}
+          soul={soul}
+          isWorking={isWorking}
+          tasks={tasks}
+          selectedTaskDetail={selectedTaskDetail}
+          onSelectTaskInGoals={(tid) => {
+            handleSelectTask(tid)
+            setActiveRoom('goals')
+          }}
+          onOpenSentinel={() => setActiveRoom('sentinel')}
+          onClose={() => setActivityOpen(false)}
         />
 
-        <main id="os-main-viewport" className="os-workspace-viewport">
-          {activeTab === 'tasks' && (
-            <TasksView
-              tasks={tasks}
-              selectedTaskId={selectedTaskId}
-              taskDetail={selectedTaskDetail}
-              liveEvents={liveEvents}
-              auditLogs={auditLogs}
-              flashKey={flashKey}
-              busyActionId={busyActionId}
-              lastReconcileResult={lastReconcileResult}
-              onSelectTask={handleSelectTask}
-              onCrystallizeSkill={handleCrystallizeSkill}
-              onReconcileTask={handleReconcileTask}
-              onCancelTask={handleCancelTask}
-              onCreateDrillTask={handleCreateDrillTask}
-            />
-          )}
+        {activeRoom === 'chat' ? (
+          <MuseChatView
+            soul={soul}
+            sideChatTitle={activeSideChat ? `${activeSideChat.emoji} ${activeSideChat.title}` : null}
+            messages={messages}
+            tasks={tasks}
+            selectedTaskDetail={selectedTaskDetail}
+            quotes={quotesBundle.quotes}
+            pendingApprovals={pendingApprovals}
+            sending={sendingWeChat}
+            streamingReplyText={streamingReplyText}
+            busyActionId={busyActionId}
+            onSendMessage={async (txt) => {
+              await handleSendWeChatMessage(txt, null)
+            }}
+            onTriggerScenario={handleTriggerScenario}
+            onDecideApproval={handleDecideApproval}
+            onInspectTaskInGoals={(tid) => {
+              handleSelectTask(tid)
+              setActiveRoom('goals')
+            }}
+            onOpenLibrary={() => setActiveRoom('library')}
+          />
+        ) : (
+          <MuseRoomsView
+            room={activeRoom}
+            tasks={tasks}
+            selectedTaskId={selectedTaskId}
+            taskDetail={selectedTaskDetail}
+            quotesBundle={quotesBundle}
+            approvals={approvals}
+            nodes={nodes}
+            platformOverrides={platformSessionOverrides}
+            skills={skills}
+            monitors={monitors}
+            auditLogs={auditLogs}
+            liveEvents={liveEvents}
+            memory={memory}
+            busyActionId={busyActionId}
+            refreshingQuotes={refreshingQuotes}
+            lastReconcileResult={lastReconcileResult}
+            injectionPayload={injectionPayload}
+            injectionSourceUrl={injectionSourceUrl}
+            injectionScanResult={injectionScanResult}
+            onSelectTask={handleSelectTask}
+            onCrystallizeSkill={handleCrystallizeSkill}
+            onReconcileTask={handleReconcileTask}
+            onCancelTask={handleCancelTask}
+            onCreateDrillTask={handleCreateDrillTask}
+            onRefreshQuotes={handleRefreshQuotes}
+            onReplaySkill={handleReplaySkill}
+            onTriggerMonitor={handleTriggerMonitor}
+            onToggleMonitorStatus={handleToggleMonitorStatus}
+            onCreateDefaultMonitor={handleCreateDefaultMonitor}
+            onDecideApproval={handleDecideApproval}
+            onChangeInjectionPayload={(payload, url) => {
+              setInjectionPayload(payload)
+              if (url !== undefined) setInjectionSourceUrl(url)
+            }}
+            onRunInjectionScan={handleRunInjectionScan}
+            onTogglePlatformSession={handleTogglePlatformSession}
+            onSendIdeaToChat={async (txt) => {
+              await handleSendWeChatMessage(txt, null)
+            }}
+            onTriggerScenario={handleTriggerScenario}
+          />
+        )}
+      </main>
 
-          {activeTab === 'quotes' && (
-            <QuotesView
-              quotesBundle={quotesBundle}
-              activeTask={activeTaskForQuotes}
-              nowMs={nowMs}
-              refreshing={refreshingQuotes}
-              onRefreshQuotes={handleRefreshQuotes}
-              onSwitchToSentinel={() => setActiveTab('sentinel')}
-            />
-          )}
+      {/* Right Rail: Muse Persona + SOUL.md + Live MEMORY.md + Connectors */}
+      <MuseRightRail
+        soul={soul}
+        onUpdateSoul={handleUpdateSoul}
+        memory={memory}
+        memoryBusy={memoryBusy}
+        onSaveMemory={handleSaveMemory}
+        onResetShortMemory={handleResetShortMemory}
+        onClearAllMemory={handleClearAllMemory}
+        config={config}
+        pairing={pairing}
+        nodes={nodes}
+        platformOverrides={platformSessionOverrides}
+        pendingApprovalsCount={pendingApprovals.length}
+        isWorking={isWorking}
+        onOpenActivity={() => setActivityOpen(true)}
+        onOpenSentinel={() => setActiveRoom('sentinel')}
+        onOpenWeChatGateway={() => setGatewayModalOpen(true)}
+      />
 
-          {activeTab === 'sentinel' && (
-            <SentinelView
-              approvals={approvals}
-              auditLogs={auditLogs}
-              nowMs={nowMs}
-              flashKey={flashKey}
-              busyActionId={busyActionId}
-              payloadInput={injectionPayload}
-              sourceUrl={injectionSourceUrl}
-              scanResult={injectionScanResult}
-              onChangePayload={(payload, url) => {
-                setInjectionPayload(payload)
-                if (url) setInjectionSourceUrl(url)
-              }}
-              onDecideApproval={handleDecideApproval}
-              onRunInjectionScan={handleRunInjectionScan}
-            />
-          )}
+      {/* Mobile Bottom 5-Tab Bar */}
+      <nav className="muse-mobile-bar" aria-label="移动端导航">
+        {(
+          [
+            ['chat', '主对话', MessageCircle],
+            ['goals', '目标', Target],
+            ['library', '成果', FolderOpen],
+            ['ideas', '灵感', Lightbulb],
+            ['sentinel', '安全', ShieldCheck],
+          ] as const
+        ).map(([roomKey, label, Icon]) => (
+          <button
+            key={roomKey}
+            type="button"
+            className={`muse-mobile-nav-btn ${activeRoom === roomKey ? 'is-active' : ''}`}
+            onClick={() => setActiveRoom(roomKey)}
+          >
+            <Icon size={18} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
 
-          {activeTab === 'nodes' && (
-            <NodesView
-              nodes={nodes}
-              pairing={pairing}
-              platformSessionOverrides={platformSessionOverrides}
-              nowMs={nowMs}
-              busyActionId={busyActionId}
-              onTogglePlatformSession={handleTogglePlatformSession}
-            />
-          )}
-
-          {activeTab === 'skills' && (
-            <SkillsView
-              skills={skills}
-              monitors={monitors}
-              flashKey={flashKey}
-              busyActionId={busyActionId}
-              onReplaySkill={handleReplaySkill}
-              onTriggerMonitor={handleTriggerMonitor}
-              onToggleMonitorStatus={handleToggleMonitorStatus}
-              onCreateDefaultMonitor={handleCreateDefaultMonitor}
-            />
-          )}
-        </main>
-      </div>
-
-      {/* 移动端 (<960px) 底部双切面切换栏 */}
-      <div className="mobile-surface-switcher" role="navigation" aria-label="双模态切面切换">
-        <button
-          id="mobile-surface-wechat"
-          type="button"
-          className={`mobile-surface-btn ${
-            mobileSurface === 'wechat' ? 'is-active' : ''
-          }`}
-          onClick={() => setMobileSurface('wechat')}
-        >
-          <MessageSquare size={15} />
-          <span>微信协同终端</span>
-          {pendingApprovalsCount > 0 && (
-            <span className="os-tab-counter is-amber mono-tabular">
-              {pendingApprovalsCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          id="mobile-surface-os"
-          type="button"
-          className={`mobile-surface-btn ${
-            mobileSurface === 'os' ? 'is-active' : ''
-          }`}
-          onClick={() => setMobileSurface('os')}
-        >
-          <LayoutDashboard size={15} />
-          <span>Runa 控制平面</span>
-        </button>
-      </div>
-
+      {/* Preserved Modals & Drawers */}
       <WeChatGatewayModal
         open={gatewayModalOpen}
         gatewayMode={gatewayMode}
@@ -983,10 +1126,13 @@ export function App() {
             const latest = await runaApi.getWeChatPairing()
             setPairing(latest)
           } catch {
-            // Keep existing pairing snapshot on transient network hiccup
+            // ignore transient hiccup
           }
         }}
-        onClose={() => setGatewayModalOpen(false)}
+        onClose={() => {
+          setGatewayModalOpen(false)
+          void refreshCoreData()
+        }}
       />
 
       <ModelConfigDrawer
@@ -1024,9 +1170,7 @@ export function App() {
               <span>{t.text}</span>
               <button
                 type="button"
-                onClick={() =>
-                  setToasts((prev) => prev.filter((item) => item.id !== t.id))
-                }
+                onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
                 aria-label="关闭通知"
               >
                 <X size={13} />
