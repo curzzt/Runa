@@ -211,9 +211,13 @@ def build_card_html(
                     sub_parts.append(f"预算 {_fmt_money(bgt)} 内" if float(total) <= float(bgt) else f"预算 {_fmt_money(bgt)}")
                 hero_sub = " · ".join(sub_parts)
 
+            tldr = str(p.get("tldr_summary") or "").strip()
+            if tldr:
+                notes.append(f"💡 省流结论：{tldr}")
+
             itinerary = str(p.get("itinerary_plan") or "").strip()
             if itinerary:
-                notes.append(f"🗺️ 分日行程方案：\n{itinerary}")
+                notes.append(f"🗺️ 顺路行程安排：\n{itinerary}")
 
             rec_ids = {i.get("id") for i in (p.get("recommended_items") or []) if isinstance(i, dict)}
             items = list(p.get("recommended_items") or p.get("items") or [])
@@ -233,9 +237,8 @@ def build_card_html(
                     f'</div>'
                 )
 
-            has_live_hotel = any(str(i.get("item_type") or "") == "hotel" for i in items)
             hotel_recs = list(p.get("hotel_recommendations") or [])
-            if hotel_recs and not has_live_hotel:
+            if hotel_recs:
                 for seg in hotel_recs[:4]:
                     c_date = str(seg.get("check_in_date") or "").strip()
                     loc = str(seg.get("location") or dest).strip()
@@ -243,13 +246,25 @@ def build_card_html(
                     prop = str(seg.get("suggested_property_name") or f"{loc}优选门店").strip()
                     ref_p = str(seg.get("reference_price_range") or "精选推荐").strip()
                     reason = str(seg.get("selection_reason") or "").strip()
+                    backup = str(seg.get("backup_property_name") or "").strip()
+                    backup_reason = str(seg.get("backup_reason") or "").strip()
+                    booking_tip = str(seg.get("booking_tip") or "").strip()
+                    meta_blocks: list[str] = []
+                    if reason:
+                        meta_blocks.append(f"✨ 推荐理由：{_esc(reason)}")
+                    if backup:
+                        b_txt = f"🔄 备选：{_esc(backup)}" + (f"（{_esc(backup_reason)}）" if backup_reason else "")
+                        meta_blocks.append(b_txt)
+                    if booking_tip:
+                        meta_blocks.append(f"⚠️ 避坑：{_esc(booking_tip)}")
+                    meta_html = "".join(f'<div class="row-meta" style="margin-top:3px">{m}</div>' for m in meta_blocks)
                     rows_html.append(
                         f'<div class="row best">'
                         f'<div class="row-left">'
                         f'<span class="plat-tag best">{_esc(c_date or "住宿优选")}</span>'
                         f'<span class="plat-tag">{_esc(pref)}</span>'
-                        f'<div class="row-title">{_esc(prop)}</div>'
-                        f'{"<div class=\"row-meta\">" + _esc(reason) + "</div>" if reason else ""}'
+                        f'<div class="row-title">首选：{_esc(prop)}</div>'
+                        f'{meta_html}'
                         f'</div>'
                         f'<div class="row-price" style="font-size:13.5px">{_esc(ref_p)}</div>'
                         f'</div>'
@@ -261,8 +276,8 @@ def build_card_html(
                 notes.append(f"🌤 {w_clean}")
             insight = str(p.get("ai_insight") or "").strip()
             if insight:
-                notes.append(f"💡 出行提示：{insight}")
-            cta = "方案结论已核验生成 · 无需额外审批"
+                notes.append(f"📌 避坑与出行提醒：{insight}")
+            cta = "方案结论已核验生成 · 附首选理由与备选平替"
         else:
             hero_label = "方案核验总额"
             hero_value = _fmt_money(p.get("amount_cny"))

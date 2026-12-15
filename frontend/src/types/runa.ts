@@ -44,6 +44,9 @@ export interface HotelRecommendationSegment {
   preference?: string
   suggested_property_name?: string
   backup_property_name?: string
+  backup_reason?: string
+  booking_tip?: string
+  highlight_tags?: string[]
   room_type?: string | null
   reference_price_range?: string
   selection_reason?: string
@@ -59,6 +62,7 @@ export interface TaskConstraints {
   return_date?: string | null
   passenger_count?: number | null
   budget_limit_cny?: number | string | null
+  tldr_summary?: string | null
   itinerary_plan?: string | null
   ai_insight?: string | null
   hotel_requests?: HotelRecommendationSegment[]

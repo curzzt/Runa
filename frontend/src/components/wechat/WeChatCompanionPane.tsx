@@ -454,6 +454,15 @@ export function WeChatCompanionPane({
                 cardPayload.member_savings_cny) as number | string | null | undefined,
             )
 
+            const tldrSummary =
+              (typeof cardPayload.tldr_summary === 'string' &&
+                cardPayload.tldr_summary.trim()) ||
+              (typeof task?.result_summary_json?.tldr_summary === 'string' &&
+                String(task.result_summary_json.tldr_summary).trim()) ||
+              (typeof task?.constraints_json?.tldr_summary === 'string' &&
+                task.constraints_json.tldr_summary.trim()) ||
+              null
+
             const itineraryPlan =
               (typeof cardPayload.itinerary_plan === 'string' &&
                 cardPayload.itinerary_plan.trim()) ||
@@ -474,7 +483,7 @@ export function WeChatCompanionPane({
                 task?.constraints_json?.hotel_requests) ||
               []
             const hotelRecs = rawHotelRecs as HotelRecommendationSegment[]
-            const hasLiveHotelQuote = displayQuotes.some((q) => q.item_type === 'hotel')
+            const preferRailOnly = Boolean(task?.constraints_json?.prefer_rail_only)
 
             const weatherObj = cardPayload.weather_info as Record<string, unknown> | undefined
             const weatherSummary =
@@ -533,6 +542,24 @@ export function WeChatCompanionPane({
                       <StatusBadge status="SUCCEEDED" />
                     </div>
 
+                    {tldrSummary && !preferRailOnly && (
+                      <div
+                        style={{
+                          fontSize: '12.5px',
+                          lineHeight: 1.55,
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          background: 'rgba(13, 148, 136, 0.06)',
+                          borderLeft: '3px solid var(--accent-jade, #0d9488)',
+                          marginBottom: '6px',
+                          color: 'var(--ink-primary, #0f172a)',
+                        }}
+                      >
+                        <strong>💡 省流结论：</strong>
+                        {purifyDisplayText(tldrSummary)}
+                      </div>
+                    )}
+
                     {itineraryPlan && (
                       <div
                         className="text-body"
@@ -547,7 +574,7 @@ export function WeChatCompanionPane({
                         }}
                       >
                         <div style={{ fontWeight: 700, marginBottom: '4px' }}>
-                          【分日行程方案】
+                          【🗺️ 顺路行程安排】
                         </div>
                         {purifyDisplayText(itineraryPlan)}
                       </div>
@@ -585,13 +612,13 @@ export function WeChatCompanionPane({
                       </>
                     )}
 
-                    {hotelRecs.length > 0 && !hasLiveHotelQuote && (
+                    {hotelRecs.length > 0 && !preferRailOnly && (
                       <div
                         style={{
                           display: 'flex',
                           flexDirection: 'column',
                           gap: '8px',
-                          marginTop: '4px',
+                          marginTop: '6px',
                         }}
                       >
                         <div
@@ -601,18 +628,20 @@ export function WeChatCompanionPane({
                             color: 'var(--ink-secondary, #475569)',
                           }}
                         >
-                          {hotelRecs.length > 1 ? '【分段住宿优选结论】' : '【住宿优选结论】'}
+                          {hotelRecs.length > 1
+                            ? '【🏨 分段住宿怎么选（附推荐理由 & 备选）】'
+                            : '【🏨 住宿怎么选（附推荐理由 & 备选）】'}
                         </div>
                         {hotelRecs.map((seg, idx) => (
                           <div
                             key={`${seg.check_in_date ?? idx}-${seg.location ?? idx}`}
                             style={{
-                              padding: '9px 11px',
+                              padding: '10px 11px',
                               borderRadius: '8px',
                               border: '1px solid rgba(15, 23, 42, 0.08)',
                               background: '#ffffff',
                               fontSize: '12.5px',
-                              lineHeight: 1.5,
+                              lineHeight: 1.55,
                             }}
                           >
                             <div
@@ -634,30 +663,76 @@ export function WeChatCompanionPane({
                                 </span>
                               )}
                             </div>
-                            <div style={{ marginTop: '3px', fontWeight: 600 }}>
-                              首选：{purifyDisplayText(seg.suggested_property_name || '')}
+                            <div style={{ marginTop: '4px', fontWeight: 600 }}>
+                              🏨 首选：{purifyDisplayText(seg.suggested_property_name || '')}
                               {seg.room_type ? ` · ${purifyDisplayText(seg.room_type)}` : ''}
                             </div>
+                            {Array.isArray(seg.highlight_tags) && seg.highlight_tags.length > 0 && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  flexWrap: 'wrap',
+                                  gap: '4px',
+                                  marginTop: '4px',
+                                }}
+                              >
+                                {seg.highlight_tags.slice(0, 4).map((tag) => (
+                                  <span
+                                    key={tag}
+                                    style={{
+                                      fontSize: '11px',
+                                      padding: '1px 6px',
+                                      borderRadius: '4px',
+                                      background: 'rgba(13, 148, 136, 0.08)',
+                                      color: '#0f766e',
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {purifyDisplayText(tag)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             {seg.selection_reason && (
                               <div
                                 style={{
-                                  marginTop: '2px',
+                                  marginTop: '4px',
                                   fontSize: '12px',
-                                  color: 'var(--ink-secondary, #475569)',
+                                  color: 'var(--ink-secondary, #334155)',
                                 }}
                               >
-                                理由：{purifyDisplayText(seg.selection_reason)}
+                                <strong>✨ 推荐理由：</strong>
+                                {purifyDisplayText(seg.selection_reason)}
                               </div>
                             )}
                             {seg.backup_property_name && (
                               <div
                                 style={{
-                                  marginTop: '2px',
+                                  marginTop: '5px',
+                                  padding: '6px 8px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(15, 23, 42, 0.03)',
                                   fontSize: '12px',
-                                  color: 'var(--ink-tertiary, #64748b)',
+                                  color: 'var(--ink-secondary, #475569)',
                                 }}
                               >
-                                备选：{purifyDisplayText(seg.backup_property_name)}
+                                <strong>🔄 备选方案：</strong>
+                                {purifyDisplayText(seg.backup_property_name)}
+                                {seg.backup_reason
+                                  ? ` —— ${purifyDisplayText(seg.backup_reason)}`
+                                  : ''}
+                              </div>
+                            )}
+                            {seg.booking_tip && (
+                              <div
+                                style={{
+                                  marginTop: '4px',
+                                  fontSize: '11.5px',
+                                  color: '#9a3412',
+                                }}
+                              >
+                                <strong>⚠️ 选房避坑：</strong>
+                                {purifyDisplayText(seg.booking_tip)}
                               </div>
                             )}
                           </div>
@@ -689,7 +764,7 @@ export function WeChatCompanionPane({
                         )}
                         {aiInsight && (
                           <div style={{ marginTop: weatherSummary ? '3px' : 0 }}>
-                            💡 {purifyDisplayText(aiInsight)}
+                            📌 {purifyDisplayText(aiInsight)}
                           </div>
                         )}
                       </div>

@@ -617,12 +617,16 @@ async def test_live_wechat_zero_ota_quotes_still_delivers_complete_zhoushan_fina
         assert oc_body["deep_link_url"] is None
         reply_text = oc_body["reply_text"]
 
-        # Must contain concrete actionable conclusions for itinerary + both nights
+        # Must contain concrete actionable conclusions + Diandian-style 4-pack (TL;DR, reason, backup, pitfall)
         assert "亚朵" in reply_text
         assert "庙子湖" in reply_text
         assert "12月31日" in reply_text
         assert "1月1日" in reply_text
         assert "1月2日" in reply_text
+        assert "省流结论" in reply_text
+        assert "推荐理由" in reply_text
+        assert "备选方案" in reply_text
+        assert "选房避坑" in reply_text
 
         # Zero hallucinations, zero waiting, zero approval, zero backend redirect
         for forbidden in (

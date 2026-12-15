@@ -162,6 +162,7 @@ def format_compact_wechat_card(
         )
         rec_items = list(p.get("recommended_items") or p.get("items") or [])
         hotel_recs = list(p.get("hotel_recommendations") or [])
+        tldr = str(p.get("tldr_summary") or "").strip()
         itinerary = str(p.get("itinerary_plan") or "").strip()
         total = p.get("recommended_total_cny") or 0
         saved = float(p.get("member_savings_cny") or 0)
@@ -170,8 +171,10 @@ def format_compact_wechat_card(
         insight = str(p.get("ai_insight") or "").strip()
 
         lines = [f"{lead_icon} {route}", "━━━━━━━━━━━━━━"]
+        if tldr:
+            lines.append(f"💡 省流结论：{purify_mobile_text(tldr)}")
         if itinerary:
-            lines.append("【分日行程方案】")
+            lines.append("【🗺️ 顺路行程安排】")
             lines.append(purify_mobile_text(itinerary))
 
         if rec_items and float(total or 0) > 0:
@@ -190,9 +193,12 @@ def format_compact_wechat_card(
                 t_short = _short_title(str(item.get("title") or ""), 32)
                 lines.append(f"• [{plat}] {t_short} — {_fmt_cny(item.get('final_price'))}")
 
-        has_live_hotel = any(str(i.get("item_type") or "") == "hotel" for i in rec_items)
-        if hotel_recs and not has_live_hotel:
-            lines.append("【分段住宿优选结论】" if len(hotel_recs) > 1 else "【住宿优选结论】")
+        if hotel_recs:
+            lines.append(
+                "【🏨 分段住宿怎么选（附推荐理由 & 备选）】"
+                if len(hotel_recs) > 1
+                else "【🏨 住宿怎么选（附推荐理由 & 备选）】"
+            )
             for idx, seg in enumerate(hotel_recs[:4], start=1):
                 c_date = str(seg.get("check_in_date") or "").strip()
                 loc = str(seg.get("location") or dest).strip()
@@ -200,11 +206,20 @@ def format_compact_wechat_card(
                 prop = str(seg.get("suggested_property_name") or f"{loc}优选门店").strip()
                 ref_p = str(seg.get("reference_price_range") or "").strip()
                 reason = str(seg.get("selection_reason") or "").strip()
-                prefix = f"{idx}. " if len(hotel_recs) > 1 else "• "
+                backup = str(seg.get("backup_property_name") or "").strip()
+                backup_reason = str(seg.get("backup_reason") or "").strip()
+                booking_tip = str(seg.get("booking_tip") or "").strip()
+                prefix = f"{idx}. " if len(hotel_recs) > 1 else "📍 "
                 lines.append(f"{prefix}{c_date + '｜' if c_date else ''}{loc}（{pref}）")
-                lines.append(f"   首选：{prop}" + (f"（参考价 {ref_p}）" if ref_p else ""))
+                lines.append(f"   🏨 首选：{prop}" + (f"（参考价 {ref_p}）" if ref_p else ""))
                 if reason:
-                    lines.append(f"   理由：{reason}")
+                    lines.append(f"   ✨ 推荐理由：{reason}")
+                if backup:
+                    lines.append(
+                        f"   🔄 备选：{backup}" + (f" —— {backup_reason}" if backup_reason else "")
+                    )
+                if booking_tip:
+                    lines.append(f"   ⚠️ 选房避坑：{booking_tip}")
 
         if not rec_items and not hotel_recs and fallback_content:
             lines.append(purify_mobile_text(fallback_content))
@@ -213,7 +228,7 @@ def format_compact_wechat_card(
             w_clean = purify_mobile_text(str(weather))
             lines.append(f"🌤 {w_clean}")
         if insight:
-            lines.append(f"💡 出行提示：{purify_mobile_text(insight)}")
+            lines.append(f"📌 避坑与出行提醒：{purify_mobile_text(insight)}")
 
         return "\n".join(lines).strip()
 

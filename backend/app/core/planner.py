@@ -354,33 +354,57 @@ def build_fallback_hotel_recommendations(
     *,
     is_self_drive: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build grounded hotel/homestay recommendations when user asks for lodging without multi-stop dates."""
+    """Build grounded hotel/homestay recommendations (with Diandian-style reasons, backup & pitfall tips)."""
     is_homestay = any(k in text for k in ("民宿", "客栈", "海景房", "渔家"))
     brand_pref = ""
     for b in ("亚朵", "全季", "希尔顿", "万豪", "洲际", "桔子水晶", "汉庭", "如家", "开元"):
         if b in text:
             brand_pref = b
             break
-    prop_name = (
-        f"{destination}核心商圈{brand_pref}酒店"
-        if brand_pref
-        else (f"{destination}品质观景精品民宿" if is_homestay else f"{destination}核心商圈高分优选酒店")
-    )
-    backup_name = (
-        f"{destination}核心区全季酒店"
-        if brand_pref != "全季"
-        else f"{destination}核心区桔子水晶酒店"
-    )
-    ref_range = (
-        "¥380 - ¥520/晚"
-        if brand_pref
-        else ("¥300 - ¥520/晚" if is_homestay else "¥280 - ¥450/晚")
-    )
-    reason = (
-        "配套免费停车位、出入主干道便捷，床品与早餐品质稳定"
-        if is_self_drive
-        else "紧邻核心交通枢纽与热门商圈，出行接驳高效且退改灵活"
-    )
+    if destination == "成都" and (brand_pref in ("", "亚朵")):
+        prop_name = "成都春熙路太古里亚朵S酒店"
+        backup_name = "全季酒店（成都春熙路太古里中心店）（参考价 ¥340-¥460/晚）"
+        tags = ["步行到春熙路地铁", "深睡床品隔音稳", "夜宵汤粥服务"]
+        reason = "就在春熙路与太古里步行圈边缘，闹中取静不吵闹，下楼吃火锅逛街不用打车；亚朵S级床品与深夜粥道对周末出游体验极友好。"
+        backup_reason = "若亚朵满房或更看重极致性价比，全季同属核心商圈且步行3分钟进地铁口，干净利落不踩雷。"
+        booking_tip = "春熙路周边尽量选背街高楼层房型，避开临近夜市排档的低层窗户。"
+        ref_range = "¥380 - ¥520/晚"
+    else:
+        prop_name = (
+            f"{destination}核心商圈{brand_pref}酒店"
+            if brand_pref
+            else (f"{destination}品质观景精品民宿" if is_homestay else f"{destination}核心商圈高分优选酒店")
+        )
+        backup_name = (
+            f"{destination}核心区全季酒店（参考价 ¥300-¥430/晚）"
+            if brand_pref != "全季"
+            else f"{destination}核心区桔子水晶酒店（参考价 ¥340-¥480/晚）"
+        )
+        ref_range = (
+            "¥380 - ¥520/晚"
+            if brand_pref
+            else ("¥300 - ¥520/晚" if is_homestay else "¥280 - ¥450/晚")
+        )
+        tags = (
+            ["免费停车位", "出入主干道顺畅", "隔音床品稳"]
+            if is_self_drive
+            else (["步行近核心景区", "实景视野好", "房东贴心接驳"] if is_homestay else ["近地铁与核心商圈", "高口碑零踩雷", "退改灵活"])
+        )
+        reason = (
+            f"自驾进出{destination}主干道不堵车，自带免费地下车库，连锁品牌床品与隔音水准在线，玩累了回来休息最省心。"
+            if is_self_drive
+            else f"位于{destination}核心动线旁，去热门景点和本地美食街都很顺路，住客真实好评率与卫生标准稳定。"
+        )
+        backup_reason = (
+            f"若首选满房或想选价格更亲民的稳妥平替，这家同样带停车位且出入景区顺路，性价比很高。"
+            if is_self_drive
+            else f"首选满房时的同地段稳妥平替，步行可达地铁与商业街，价格更亲民且品控稳定。"
+        )
+        booking_tip = (
+            "订民宿记得看近3个月住客实拍图并确认空调热水；节假日尽量选高楼层安静房。"
+            if is_homestay
+            else "下单后可备注『高楼层、远离电梯间与连廊』，睡眠体验会好很多。"
+        )
     pref_tags: list[str] = []
     if "性价比" in text:
         pref_tags.append("高性价比")
@@ -397,6 +421,9 @@ def build_fallback_hotel_recommendations(
             "preference": "·".join(pref_tags) if pref_tags else "高性价比优选",
             "suggested_property_name": prop_name,
             "backup_property_name": backup_name,
+            "backup_reason": backup_reason,
+            "booking_tip": booking_tip,
+            "highlight_tags": tags,
             "room_type": "海景特色大床房" if is_homestay else "高级大床房",
             "reference_price_range": ref_range,
             "selection_reason": reason,
@@ -501,38 +528,53 @@ def _extract_deterministic_hotel_requests(
         clean_loc = loc.replace("附近", "")
         if "舟山" in (destination + loc) and brand_pref == "亚朵" and ("码头" in loc or mentions_dongji):
             prop_name = "舟山普陀东港亚朵酒店"
-            backup_name = "全季酒店（舟山朱家尖蜈蚣峙码头店）"
+            backup_name = "全季酒店（舟山朱家尖蜈蚣峙码头店）（参考价 ¥330 - ¥460/晚）"
             room_type = "几木/高级大床房"
             ref_range = "¥380 - ¥520/晚"
-            reason = "距朱家尖蜈蚣峙码头约15分钟车程，配备免费停车位，次日早班船登岛便捷且跨年性价比优于景区高溢价酒店"
+            tags = ["距蜈蚣峙码头15分钟", "免费地库停车", "床品隔音稳"]
+            reason = "离去庙子湖岛的朱家尖蜈蚣峙码头车程仅15分钟，第二天赶早班船不慌；自带免费地下车库且周边东港商圈吃海鲜比景区实惠，跨年性价比远优于码头旁溢价民宿。"
+            backup_reason = "如果东港亚朵满房或想早上多睡半小时，选蜈蚣峙码头全季步行就能进客运大厅检票；喜欢夜宵大排档也可看舟山沈家门渔港亚朵酒店。"
+            booking_tip = "自驾车次日不能上岛，早上退房直接开到蜈蚣峙码头立体停车场过夜即可，建议选高楼层安静房保证睡眠。"
         elif "庙子湖" in loc and is_homestay:
-            prop_name = "东极庙子湖岛观海精品民宿（石码头至灯塔沿线朝东海景房）"
-            backup_name = "庙子湖岛财伯公广场近码头精品渔家民宿"
-            room_type = "一线观海大床房"
-            ref_range = "¥320 - ¥560/晚"
-            reason = "步行可达客运码头与东极亭观日出点，冬季登岛建议优先选配冷暖空调与24小时热水的房型"
+            prop_name = "东极岛庙子湖·海角一号观海民宿"
+            backup_name = "东极岛庙子湖·东极故事/财伯公近码头海景民宿（参考价 ¥260 - ¥420/晚）"
+            room_type = "一线朝东海景大床房"
+            ref_range = "¥320 - ¥550/晚"
+            tags = ["下船步行5分钟", "躺看海上日出", "无需爬陡坡"]
+            reason = "庙子湖岛全是山坡台阶，这家从客运码头步行约5分钟即达，不用拖行李爬坡；正面无遮挡朝东看海，天气好时在房间就能看第一缕日出。"
+            backup_reason = "价格更亲民且就在主街餐饮区旁，下楼吃海鲜面方便，房东还能帮忙盯次日返程船班动态。"
+            booking_tip = "冬季海岛湿冷，订房前一定和老板确认『空调制热正常 + 24小时独立电热水器』，避开一楼临街或被礁石挡视线的假海景房。"
         elif brand_pref:
             prop_name = f"{destination if destination not in clean_loc else ''}{clean_loc}{brand_pref}酒店"
-            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}全季/桔子水晶酒店"
+            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}全季/桔子水晶酒店（参考价 ¥300 - ¥440/晚）"
             room_type = "高级大床房"
             ref_range = "¥360 - ¥520/晚"
+            tags = ["自驾免费停车", "核心位置不绕路", "连锁品控稳"] if is_self_drive else ["核心地段", "出行接驳快", "高口碑"]
             reason = (
-                f"靠近{clean_loc}，提供自驾停车位，品牌服务与隔音体验稳定"
+                f"靠近{clean_loc}主干道，自带自驾停车位，连锁品牌隔音与早餐体验稳定，次日衔接后续行程最顺路。"
                 if is_self_drive
-                else f"靠近{clean_loc}核心位置，交通接驳便利且综合评分高"
+                else f"靠近{clean_loc}核心位置，交通接驳便利且近期住客真实好评稳定。"
             )
+            backup_reason = f"首选满房时的同片区稳妥平替，位置同样靠近{clean_loc}，价格更亲民且卫生隔音有保障。"
+            booking_tip = "节假日房源紧俏，建议优先锁定含免费取消条款的房型，并备注远离电梯口。"
         elif is_homestay:
-            prop_name = f"{destination if destination not in clean_loc else ''}{clean_loc}观海精品民宿"
-            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}口碑景观客栈"
+            prop_name = f"{destination if destination not in clean_loc else ''}{clean_loc}一线观景精品民宿"
+            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}近核心区高分客栈（参考价 ¥240 - ¥390/晚）"
             room_type = "景观特色大床房"
             ref_range = "¥300 - ¥520/晚"
-            reason = f"位于{clean_loc}核心游览动线旁，步行观景便利，建议筛选含码头/景区接驳服务房源"
+            tags = ["核心景观位", "步行逛景点", "房东贴心接驳"]
+            reason = f"位于{clean_loc}核心游览动线旁，推窗见景且不用拖行李走冤枉路，真实住客出片率与口碑俱佳。"
+            backup_reason = f"首选满房或想选性价比更高方案时的口碑平替，吃饭出行更集中。"
+            booking_tip = "订民宿务必翻看近3个月评论区住客实拍图，提前确认隔音、空调制热与停车接驳细节。"
         else:
             prop_name = f"{destination if destination not in clean_loc else ''}{clean_loc}精选高分酒店"
-            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}全季酒店"
+            backup_name = f"{destination if destination not in clean_loc else ''}{clean_loc}全季酒店（参考价 ¥260 - ¥390/晚）"
             room_type = "舒适大床房"
             ref_range = "¥260 - ¥420/晚"
-            reason = f"紧邻{clean_loc}，交通及餐饮配套成熟，同档位综合性价比突出"
+            tags = ["高性价比", "餐饮配套熟", "出行顺路"]
+            reason = f"紧邻{clean_loc}核心节点，周边餐饮配套成熟，不绕远路且同档位性价比突出。"
+            backup_reason = f"华住系同片区稳妥备选，品控标准化，适合作为满房替补。"
+            booking_tip = "建议避开沿街低楼层房间，入住体验更安静。"
 
         pref_tags = []
         if "性价比" in focus_clause:
@@ -553,6 +595,9 @@ def _extract_deterministic_hotel_requests(
                 "preference": "·".join(pref_tags) if pref_tags else "精选住宿",
                 "suggested_property_name": prop_name,
                 "backup_property_name": backup_name,
+                "backup_reason": backup_reason,
+                "booking_tip": booking_tip,
+                "highlight_tags": tags,
                 "room_type": room_type,
                 "reference_price_range": ref_range,
                 "selection_reason": reason,
@@ -1064,11 +1109,21 @@ def _deterministic_extract_and_plan(
                 day_lines.append(f"第2天（{_cn_md(return_date)}）：{dest_display}深度体验与美食品鉴 → 适时返程")
         itinerary_plan = "\n".join(day_lines)
 
+    default_tldr: str | None = None
+    if "庙子湖" in text or "东极" in text:
+        default_tldr = "去东极庙子湖岛最关键就两件事：第一晚住离朱家尖蜈蚣峙码头15分钟车程内的连锁酒店（好停车、不耽误早班船），岛上民宿选离码头步行5分钟且带热空调与独立热水的朝东海景房，按下面这套走最省心不踩雷。"
+    elif transport_mode == "self_drive" and hotel_recommendations:
+        first_prop = str(hotel_recommendations[0].get("suggested_property_name") or "")
+        default_tldr = f"自驾去{dest_display}核心是『好停车 + 不绕回头路 + 隔音睡得好』，优先锁带免费地库的首选门店（{first_prop}），满房直接切同片区备选平替即可。"
+    elif not prefer_rail_only and hotel_recommendations:
+        first_prop = str(hotel_recommendations[0].get("suggested_property_name") or "")
+        default_tldr = f"这趟去{dest_display}优先选核心动线旁且口碑稳定的『{first_prop}』，兼顾交通接驳与睡眠品质，下面同步附上了推荐理由、满房备选与选房避坑细节。"
+
     default_insight: str | None = None
     if "庙子湖" in text or "东极" in text:
-        default_insight = "前往庙子湖岛须在「舟山朱家尖蜈蚣峙码头」乘船（车辆不可上岛，停码头停车场即可）；请提前在「舟山海星轮船」或「东极海运」公众号实名购好往返船票。"
+        default_insight = "前往庙子湖岛须在「舟山朱家尖蜈蚣峙码头」乘船（车辆不可上岛，停码头立体停车场封顶约¥30-¥40/天）；船票务必提前3天在「舟山海星轮船」公众号实名抢票，上岛当天先订好返程票。"
     elif transport_mode == "self_drive":
-        default_insight = f"自驾前往{dest_display}建议预订自带免费停车场的门店，节假日错峰出行并提前确认房源保留时间。"
+        default_insight = f"自驾前往{dest_display}建议预订自带免费地下停车场的门店，节假日错峰出发并在下单后备注高楼层安静房。"
 
     constraints: dict[str, Any] = {
         "origin": origin,
@@ -1083,6 +1138,7 @@ def _deterministic_extract_and_plan(
         "budget_limit_cny": budget_val,
         "transport_mode": transport_mode,
         "need_itinerary": need_itinerary,
+        "tldr_summary": default_tldr,
         "itinerary_plan": itinerary_plan,
         "hotel_requests": hotel_requests,
         "hotel_recommendations": hotel_recommendations,
@@ -1229,15 +1285,22 @@ async def generate_execution_plan(
     try:
         prompt = (
             f"当前基准日期：{today_str}。\n"
-            "请严格忠于用户原话提取结构化槽位并直接给出可落地的最终出行与住宿结论，仅输出一个 JSON 对象（不要输出任何额外说明）。\n"
+            "请参考【小红书「点点」AI智能体】的高口碑旅行与选酒店回复风格（像一个替用户刷完几百篇真实住客评价、亲自踩过雷的懂行朋友，直接给能抄作业的干货结论），提取结构化槽位并输出合法 JSON 对象（不要输出任何额外说明）。\n"
             "【最高红线 1：严禁无中生有 / 严禁脑补默认参数】\n"
-            "1. 若用户原话没有明确说出出发城市，origin 必须填 null（绝不允许默认填杭州或其他城市）！\n"
-            "2. 若用户原话没有明确说出几个人出行，passenger_count 必须填 null（绝不允许默认填 2）！\n"
-            "3. 若用户原话没有明确说出预算金额数字，budget_limit_cny 必须填 null（“性价比高”不是预算金额，必须填 null）！\n"
-            "4. transport_mode 枚举：用户提到自驾/开车填 \"self_drive\"；仅订酒店/民宿未提机票高铁填 \"hotel_only\"；仅查高铁填 \"rail_only\"；同时需大交通+住宿填 \"bundle\"。\n"
-            "【最高红线 2：直接给出明确可落地的最终结论，严禁让用户等待、审批或去后台查看】\n"
-            "5. hotel_requests 中每一晚住宿都必须给出该地点真实存在或高度匹配的具体首选门店名（suggested_property_name，如舟山去庙子湖岛在朱家尖蜈蚣峙码头乘船，附近真实亚朵为“舟山普陀东港亚朵酒店”或“舟山沈家门渔港亚朵酒店”）、高性价比备选门店（backup_property_name）、符合档期的市场参考价区间（reference_price_range，如“¥380-¥520/晚”）以及具体推荐理由（selection_reason，含码头/景点接驳距离、自驾停车等实用结论）。\n"
-            "6. 所有文本字段严禁出现“请等待”、“请审批”、“确认后下单”、“去后台/控制台查看”等话术。\n"
+            "1. 若用户原话未明确说出出发城市，origin 必须填 null（绝不允许默认填杭州或其他城市）！\n"
+            "2. 若用户原话未明确说出几个人出行，passenger_count 必须填 null（绝不允许默认填 2）！\n"
+            "3. 若用户原话未明确说出具体预算金额数字，budget_limit_cny 必须填 null（“性价比高”不是预算金额，必须填 null；且当 budget_limit_cny 为 null 时，所有文案中严禁出现“预算”二字，用“价格更亲民/性价比更高”代替）！\n"
+            "4. transport_mode 枚举：提到自驾/开车填 \"self_drive\"；仅订酒店/民宿未提机票高铁填 \"hotel_only\"；仅查高铁填 \"rail_only\"；同时需大交通+住宿填 \"bundle\"。\n"
+            "【最高红线 2：小红书「点点」式选酒店四件套（首选+推荐理由+备选及理由+选房避坑），零等待零审批】\n"
+            "5. tldr_summary：1~2句『一句话省流结论』，一针见血点破这次行程/选住宿最怕踩什么坑、怎么选最顺最舒服（活人经验感，拒绝套话）。\n"
+            "6. hotel_requests 中每一晚（或单目的地住宿）都必须给出：\n"
+            "   - suggested_property_name：真实具体首选门店（如舟山去庙子湖在朱家尖蜈蚣峙码头乘船，首选“舟山普陀东港亚朵酒店”）；\n"
+            "   - highlight_tags：2~3个直击痛点的亮点短标签数组（如 [\"距码头15分钟\", \"免费地库停车\", \"床品隔音稳\"]）；\n"
+            "   - selection_reason：具体推荐理由（写清距景点/码头/地铁真实车程或步行分钟数、停车/隔音/早餐/景观痛点解决，严禁“交通便利环境优美”等空话）；\n"
+            "   - backup_property_name：具体高性价比备选/平替门店及参考价（如“全季酒店（舟山朱家尖蜈蚣峙码头店）（约 ¥330-¥460/晚）”）；\n"
+            "   - backup_reason：备选推荐理由（讲清什么情况下换选这家：如首选满房替补、离检票口步行更近可多睡半小时、近夜宵街或价格更亲民）；\n"
+            "   - booking_tip：一句话真实住客选房避坑 Tips（如海岛冬季确认空调制热与24h独立热水器、避开一楼挡视线假海景房、高楼层远离电梯间等）。\n"
+            "7. 所有文本严禁出现“请等待”、“请审批”、“确认后下单”、“去后台/控制台查看”等话术。\n"
             "JSON 字段定义：\n"
             "{\n"
             '  "origin": string | null,\n'
@@ -1247,12 +1310,13 @@ async def generate_execution_plan(
             '  "passenger_count": integer | null,\n'
             '  "budget_limit_cny": number | null,\n'
             '  "transport_mode": "self_drive" | "hotel_only" | "rail_only" | "bundle",\n'
-            '  "title": "简明中文方案结论标题（严禁包含未提及的预算/人数/出发地，严禁出现英文枚举或审批字眼）",\n'
+            '  "title": "像小红书点点攻略一样清爽直观的中文标题（严禁含未提及的预算/人数/出发地，严禁英文枚举或审批字眼）",\n'
+            '  "tldr_summary": "1~2句活人感省流核心判断（为什么这么排、选店核心抓手是什么）",\n'
             '  "hotel_requests": [\n'
-            '    {"check_in_date": "YYYY-MM-DD", "nights": 1, "location": "具体区域/码头/海岛", "hotel_type": "hotel" | "homestay", "preference": "用户偏好如优先亚朵/高性价比/民宿", "suggested_property_name": "具体真实首选门店或片区代表民宿", "backup_property_name": "高性价比备选门店", "room_type": "具体房型名", "reference_price_range": "如 ¥380-¥520/晚", "selection_reason": "接驳距离/自驾停车/选房要点等具体结论"}\n'
+            '    {"check_in_date": "YYYY-MM-DD", "nights": 1, "location": "具体片区/码头/海岛", "hotel_type": "hotel" | "homestay", "preference": "如优先亚朵/高性价比/海景民宿", "suggested_property_name": "具体真实首选门店", "room_type": "具体推荐房型", "reference_price_range": "如 ¥380-¥520/晚", "highlight_tags": ["亮点1", "亮点2", "亮点3"], "selection_reason": "具体距离/停车/体验推荐理由", "backup_property_name": "具体备选/平替门店（含参考价）", "backup_reason": "备选优势与适用情况（满房替补/距离更近/价格更亲民等）", "booking_tip": "真实住客选房避坑细节"}\n'
             "  ],\n"
-            '  "itinerary_plan": "若用户要求规划行程，给出按天分段、精确到上午/下午/晚上动线与码头乘船/停车接驳的可执行中文行程方案（3~8行）；否则填 null",\n'
-            '  "ai_insight": "关键落地提醒（如具体乘船码头名称、官方购票公众号、自驾过夜停车建议等，不超过90字）"\n'
+            '  "itinerary_plan": "若涉及行程安排，给出按天顺路不折返、带时间节奏与交通停车衔接的可执行路线（3~8行）；纯查单车票填 null",\n'
+            '  "ai_insight": "硬核避坑锦囊（如官方抢船票公众号、码头过夜停车费、海岛防风穿搭等，不超过100字）"\n'
             "}\n"
             f"用户原话：{raw_input}"
         )
@@ -1263,13 +1327,13 @@ async def generate_execution_plan(
                 {
                     "role": "system",
                     "content": (
-                        "你是 Runa 零幻觉直出结论规划器。严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求，直接给出完整可落地的方案结论。只输出合法 JSON。"
+                        "你是 Runa 零幻觉决策攻略规划器（融合小红书「点点」AI 的真实住客经验编排力）。严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求；选酒店必带推荐理由、具体备选及避坑细节。只输出合法 JSON。"
                     ),
                 },
                 {"role": "user", "content": prompt},
             ],
             max_tokens=4096,
-            temperature=0.1,
+            temperature=0.15,
             structured_json=True,
         )
         async with httpx.AsyncClient(timeout=38.0) as client:
@@ -1351,23 +1415,27 @@ async def generate_execution_plan(
                             if isinstance(h, dict) and (h.get("location") or h.get("suggested_property_name"))
                         ]
                         if valid_hotels:
-                            # Keep c["hotel_requests"] populated when dated segments exist or LLM extracted explicit segments
-                            if c.get("hotel_requests") or len(valid_hotels) >= 1:
-                                if c.get("hotel_requests"):
-                                    # Merge any missing fallback fields (reference_price_range, backup_property_name, selection_reason)
-                                    det_segs = list(c["hotel_requests"])
-                                    for idx_h, vh in enumerate(valid_hotels):
-                                        if idx_h < len(det_segs):
-                                            for fk in ("backup_property_name", "reference_price_range", "selection_reason", "room_type"):
-                                                if not vh.get(fk) and det_segs[idx_h].get(fk):
-                                                    vh[fk] = det_segs[idx_h][fk]
-                                    c["hotel_requests"] = valid_hotels
-                                c["hotel_recommendations"] = valid_hotels
-                                if c.get("hotel_requests"):
-                                    c["nights"] = max(
-                                        1,
-                                        sum(int(h.get("nights") or 1) for h in valid_hotels),
-                                    )
+                            det_source = list(c.get("hotel_requests") or c.get("hotel_recommendations") or [])
+                            for idx_h, vh in enumerate(valid_hotels):
+                                fallback_seg = det_source[idx_h] if idx_h < len(det_source) else (det_source[0] if det_source else {})
+                                for fk in (
+                                    "backup_property_name",
+                                    "backup_reason",
+                                    "booking_tip",
+                                    "highlight_tags",
+                                    "reference_price_range",
+                                    "selection_reason",
+                                    "room_type",
+                                ):
+                                    if not vh.get(fk) and fallback_seg.get(fk):
+                                        vh[fk] = fallback_seg[fk]
+                            if c.get("hotel_requests"):
+                                c["hotel_requests"] = valid_hotels
+                                c["nights"] = max(
+                                    1,
+                                    sum(int(h.get("nights") or 1) for h in valid_hotels),
+                                )
+                            c["hotel_recommendations"] = valid_hotels
 
                     # Refresh step labels if lodging-only or destination updated
                     is_lodging_only = c.get("transport_mode") in ("self_drive", "hotel_only") or not c.get("origin")
@@ -1390,6 +1458,10 @@ async def generate_execution_plan(
 
                 if llm_slots.get("title"):
                     base_plan["title"] = str(llm_slots["title"]).strip()[:200]
+                if llm_slots.get("tldr_summary"):
+                    base_plan["constraints"]["tldr_summary"] = str(
+                        llm_slots["tldr_summary"]
+                    ).strip()[:320]
                 if llm_slots.get("itinerary_plan"):
                     base_plan["constraints"]["itinerary_plan"] = str(
                         llm_slots["itinerary_plan"]
@@ -1397,7 +1469,7 @@ async def generate_execution_plan(
                 if llm_slots.get("ai_insight"):
                     base_plan["constraints"]["ai_insight"] = str(
                         llm_slots["ai_insight"]
-                    ).strip()[:280]
+                    ).strip()[:320]
             base_plan["planner_provider"] = "openai_compatible"
             base_plan["llm_model"] = runtime_config.llm_model
     except Exception as exc:
@@ -1412,21 +1484,24 @@ async def generate_execution_plan(
 
 
 async def generate_assistant_reply(raw_input: str) -> dict[str, Any]:
-    """Generate a natural Chinese final conclusion via DeepSeek-V4.1-Flash-1214 / OpenAI-compatible LLM for general WeChat inquiries."""
+    """Generate a natural Chinese final conclusion via DeepSeek-V4.1-Flash-1214 in Xiaohongshu Diandian AI style."""
     if runtime_config.effective_planner == "openai_compatible":
         try:
             active_model_label = runtime_config.llm_model_display_name
             system_prompt = (
-                f"你是 Runa（个人通用执行 AI 智能体助手），当前接入 {active_model_label} 大模型引擎，在微信对话中直接为用户交付最终执行结论。\n"
-                "你的核心能力包括：\n"
-                "1. 通用智能问答、方案撰写、代码与日程规划，一步给出完整结果；\n"
-                "2. 出行路线与分段酒店/民宿比价优选方案（整合铁路 12306 实时余票、携程、飞猪、美团、亚朵官方方案与当地实时天气）；\n"
-                "3. 外部网页安全抓取与防提示词注入净读摘要；\n"
-                "4. 定时低价机票/高铁余票自动巡检与微信降价直推提醒。\n"
+                f"你是 Runa（个人生活与出行决策 AI 智能体），当前接入 {active_model_label} 大模型引擎，在微信对话中直接为用户交付能『一键抄作业』的最终结论。\n"
+                "【核心回复风格：参考小红书「点点」AI智能体的“活人感经验编排”风格】：\n"
+                "1. 先给『💡 省流结论』：开头1~2句直接给最核心的判断，拒绝套话、公文腔和百科式铺垫；\n"
+                "2. 选酒店/民宿/探店/方案推荐时，必须像替用户刷完几百篇真实住客笔记和评论区排雷的懂行朋友一样，按以下四件套清晰给出：\n"
+                "   • 🏨 首选推荐（具体门店 + 房型/参考价 + 2~3个核心亮点标签）\n"
+                "   • ✨ 推荐理由（具体到离码头/景点/地铁几分钟、好不好停车、隔音床品如何，绝不写“交通便利环境优美”这类空话）\n"
+                "   • 🔄 备选/平替方案（具体备选门店 + 什么情况下选它：如首选满房、想离检票口更近或价格更亲民）\n"
+                "   • ⚠️ 避坑提醒（提炼评论区真实高频踩雷点，如楼层朝向、空调热水、船票停车细节）\n"
+                "3. 手机微信友好排版：分段清爽、短句为主、重点突出，一眼能扫完重点。\n"
                 "【严格对话交付红线】：\n"
-                "- 微信对话里的每一条回复都必须是完整、直接可用的最终结论！严禁要求用户『等待』、『人工审批』、『回复同意/确认锁单』或『前往后台/控制台/网页查看』；\n"
-                "- 严格忠于用户原话，严禁无中生有或脑补用户未提及的预算、人数、出发地等假设条件；\n"
-                "- 使用自然、干练、友好的中文直接作答，严禁出现任何英文大写下划线状态枚举词。"
+                "- 每一条回复都必须是完整、直接可用的最终结论！严禁要求用户『等待』、『人工审批』、『回复同意/确认锁单』或『前往后台/控制台/网页查看』；\n"
+                "- 严格忠于用户原话，严禁无中生有或脑补用户未提及的预算金额、人数、出发地等假设条件；\n"
+                "- 全程自然中文，严禁出现任何英文大写下划线状态枚举词。"
             )
             req_payload = _build_chat_completion_payload(
                 model=runtime_config.llm_model,

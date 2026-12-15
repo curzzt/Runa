@@ -954,6 +954,7 @@ def _compose_direct_travel_conclusion(
     title: str,
     route_label: str,
     transport_mode: str,
+    tldr_summary: str | None = None,
     itinerary_plan: str | None,
     recommended_quotes: list[PriceQuote],
     total_estimated_cny: Decimal,
@@ -966,7 +967,18 @@ def _compose_direct_travel_conclusion(
     ai_insight: str | None,
     plat_cn: dict[str, str],
 ) -> str:
-    """Compose a self-contained, zero-hallucination final travel/lodging conclusion for WeChat."""
+    """Compose a self-contained, Xiaohongshu Diandian-style travel & hotel decision guide for WeChat."""
+    from datetime import date as _dt_date
+
+    def _fmt_date_badge(iso_s: str, s_nights: int) -> str:
+        if not iso_s:
+            return ""
+        try:
+            d_obj = _dt_date.fromisoformat(iso_s[:10])
+            return f"{iso_s[:10]}（{d_obj.month}月{d_obj.day}日 · {s_nights}晚）｜"
+        except ValueError:
+            return f"{iso_s}（{s_nights}晚）｜"
+
     icon = (
         "🚗"
         if transport_mode == "self_drive"
@@ -980,12 +992,14 @@ def _compose_direct_travel_conclusion(
     )
     sections: list[str] = [f"{icon} {clean_title}", "━━━━━━━━━━━━━━"]
 
-    if itinerary_plan:
-        sections.append(f"【分日行程方案】\n{itinerary_plan.strip()}")
+    if tldr_summary and not prefer_rail_only:
+        sections.append(f"💡 省流结论：{tldr_summary.strip()}")
 
-    has_live_hotel_quote = any(q.item_type == "hotel" for q in recommended_quotes)
+    if itinerary_plan:
+        sections.append(f"【🗺️ 顺路行程安排】\n{itinerary_plan.strip()}")
+
     if recommended_quotes:
-        quote_lines = ["【跨平台比价优选结论】"]
+        quote_lines = ["【💰 跨平台比价核验结论】"]
         total_val = float(total_estimated_cny)
         total_str = f"¥{total_val:,.0f}" if total_val.is_integer() else f"¥{total_val:,.2f}"
         meta_tags: list[str] = []
@@ -1003,7 +1017,7 @@ def _compose_direct_travel_conclusion(
                 over = abs(bs)
                 over_s = f"¥{over:,.0f}" if over.is_integer() else f"¥{over:,.2f}"
                 meta_tags.append(f"超出 {bgt_s} 预算 {over_s}")
-        price_header = f"💰 核验优选合计：{total_str}" + (f"（{' · '.join(meta_tags)}）" if meta_tags else "")
+        price_header = f"核验优选合计：{total_str}" + (f"（{' · '.join(meta_tags)}）" if meta_tags else "")
         quote_lines.append(price_header)
         for q in recommended_quotes:
             p_name = plat_cn.get(q.platform.lower(), q.platform)
@@ -1012,8 +1026,14 @@ def _compose_direct_travel_conclusion(
             quote_lines.append(f"• [{p_name}] {q.title} — {qp}")
         sections.append("\n".join(quote_lines))
 
-    if hotel_recommendations and not prefer_rail_only and not has_live_hotel_quote:
-        htl_lines = ["【分段住宿优选结论】" if len(hotel_recommendations) > 1 else "【住宿优选结论】"]
+    live_hotel_quote = next((q for q in recommended_quotes if q.item_type == "hotel"), None)
+    if hotel_recommendations and not prefer_rail_only:
+        htl_header = (
+            "【🏨 分段住宿怎么选（附推荐理由 & 备选）】"
+            if len(hotel_recommendations) > 1
+            else "【🏨 住宿怎么选（附推荐理由 & 备选）】"
+        )
+        htl_lines = [htl_header]
         for idx, seg in enumerate(hotel_recommendations, start=1):
             c_date = str(seg.get("check_in_date") or "").strip()
             s_nights = int(seg.get("nights") or 1)
@@ -1024,16 +1044,38 @@ def _compose_direct_travel_conclusion(
             ref_price = str(seg.get("reference_price_range") or "").strip()
             reason = str(seg.get("selection_reason") or "").strip()
             backup = str(seg.get("backup_property_name") or "").strip()
+            backup_reason = str(seg.get("backup_reason") or "").strip()
+            booking_tip = str(seg.get("booking_tip") or "").strip()
+            raw_tags = seg.get("highlight_tags")
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
 
-            prefix = f"{idx}. " if len(hotel_recommendations) > 1 else "• "
-            date_part = f"{c_date}（{s_nights}晚）｜" if c_date else ""
+            if live_hotel_quote is not None and len(hotel_recommendations) == 1:
+                p_name = plat_cn.get(live_hotel_quote.platform.lower(), live_hotel_quote.platform)
+                qf = float(live_hotel_quote.final_price or 0)
+                qp = f"¥{qf:,.0f}" if qf.is_integer() else f"¥{qf:,.2f}"
+                prop_detail = f"{live_hotel_quote.title}（{p_name}核验直订价 {qp}）"
+            else:
+                prop_detail = (
+                    f"{prop}"
+                    + (f" · {room}" if room and room not in prop else "")
+                    + (f"（参考价 {ref_price}）" if ref_price else "")
+                )
+
+            prefix = f"{idx}. " if len(hotel_recommendations) > 1 else "📍 "
+            date_part = _fmt_date_badge(c_date, s_nights)
             htl_lines.append(f"{prefix}{date_part}{loc}（{pref}）")
-            prop_detail = f"{prop}" + (f" · {room}" if room else "") + (f"（参考价 {ref_price}）" if ref_price else "")
-            htl_lines.append(f"   首选推荐：{prop_detail}")
+            htl_lines.append(f"   🏨 首选推荐：{prop_detail}")
+            if tags:
+                htl_lines.append(f"   🏷️ 核心亮点：{' · '.join(tags[:3])}")
             if reason:
-                htl_lines.append(f"   推荐理由：{reason}")
+                htl_lines.append(f"   ✨ 推荐理由：{reason}")
             if backup:
-                htl_lines.append(f"   备选门店：{backup}")
+                b_line = f"   🔄 备选方案：{backup}"
+                if backup_reason:
+                    b_line += f" —— {backup_reason}"
+                htl_lines.append(b_line)
+            if booking_tip:
+                htl_lines.append(f"   ⚠️ 选房避坑：{booking_tip}")
         sections.append("\n".join(htl_lines))
 
     tips_lines: list[str] = []
@@ -1044,9 +1086,9 @@ def _compose_direct_travel_conclusion(
             .strip()
         )
         if w_clean:
-            tips_lines.append(f"🌤 {w_clean}")
+            tips_lines.append(f"🌤 当地天气：{w_clean}")
     if ai_insight:
-        tips_lines.append(f"💡 出行提示：{ai_insight.strip()}")
+        tips_lines.append(f"📌 避坑与出行提醒：{ai_insight.strip()}")
     if tips_lines:
         sections.append("\n".join(tips_lines))
 
@@ -1086,6 +1128,7 @@ async def _execute_travel_parity_pipeline(
         if isinstance(c.get("hotel_recommendations"), list) and c.get("hotel_recommendations")
         else (list(hotel_requests) if hotel_requests else [])
     )
+    tldr_summary = str(c.get("tldr_summary") or "").strip() or None
     itinerary_plan = str(c.get("itinerary_plan") or "").strip() or None
     ai_insight = str(c.get("ai_insight") or "").strip() or None
     read_only = bool(c.get("read_only_query", False)) or direct_conclusion_mode
@@ -1330,6 +1373,7 @@ async def _execute_travel_parity_pipeline(
             title=task.title,
             route_label=route_label,
             transport_mode=transport_mode,
+            tldr_summary=tldr_summary,
             itinerary_plan=itinerary_plan,
             recommended_quotes=list(parity.recommended_quotes),
             total_estimated_cny=parity.total_estimated_cny,
@@ -1359,6 +1403,7 @@ async def _execute_travel_parity_pipeline(
             "member_savings_cny": float(parity.member_savings_cny) if parity.verified_quotes else None,
             "budget_limit_cny": float(bgt) if bgt is not None else None,
             "budget_saved_cny": float(budget_saved) if budget_saved is not None else None,
+            "tldr_summary": tldr_summary,
             "itinerary_plan": itinerary_plan,
             "hotel_recommendations": hotel_recommendations,
             "ai_insight": ai_insight,
@@ -1384,6 +1429,7 @@ async def _execute_travel_parity_pipeline(
                     "public_baseline_total_cny": float(parity.public_baseline_total_cny) if parity.verified_quotes else None,
                     "member_savings_cny": float(parity.member_savings_cny) if parity.verified_quotes else None,
                     "budget_saved_cny": float(budget_saved) if budget_saved is not None else None,
+                    "tldr_summary": tldr_summary,
                     "itinerary_plan": itinerary_plan,
                     "hotel_recommendations": hotel_recommendations,
                     "ai_insight": ai_insight,
