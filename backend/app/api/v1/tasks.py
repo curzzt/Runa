@@ -8,6 +8,7 @@ from fastapi import APIRouter, Body, Depends, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.accounts import get_current_account
 from app.core.orchestrator import (
     _update_approval_cards_in_chat,
     create_and_run_task,
@@ -19,7 +20,7 @@ from app.core.sentinel import record_audit_log
 from app.core.state_machine import transition_task_atomic
 from app.database import get_db
 from app.infra.ws_hub import ws_hub
-from app.models.entities import AuditLog, Task
+from app.models.entities import Account, AuditLog, Task
 from app.schemas.contracts import (
     CrystallizeSkillRequest,
     HumanResolveRequest,
@@ -39,11 +40,16 @@ router = APIRouter(prefix="/tasks", tags=["Tasks & State Machine"])
 async def list_tasks(
     status_filter: str | None = Query(default=None, alias="status"),
     source_channel: str | None = Query(default=None),
+    scope: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     stmt = select(Task)
+    # Multi-account isolation: each account sees its own tasks; owner can pass ?scope=all for global view
+    if not (current.role == "OWNER" and scope == "all"):
+        stmt = stmt.where(Task.account_id == current.id)
     if status_filter:
         stmt = stmt.where(Task.status == status_filter)
     if source_channel:
@@ -56,6 +62,7 @@ async def list_tasks(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_task(
     req: TaskCreateRequest,
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     is_wx = (req.source_channel or "").strip().upper() in (
@@ -68,7 +75,9 @@ async def create_task(
         db,
         raw_input=req.raw_input,
         source_channel=req.source_channel,
-        sender_id=req.sender_id,
+        sender_id=req.sender_id or current.id,
+        conversation_id=current.default_conversation_id,
+        account_id=current.id,
         explicit_budget=req.budget_limit_cny,
         scenario_type=req.scenario_type,
         fault_injection=req.fault_injection,

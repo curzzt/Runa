@@ -89,20 +89,31 @@ class CaptchaOrLoginWall:
     reason: str
 
 
-def get_profile_dir(platform: str) -> Path:
+def _safe_account_segment(account_id: str | None) -> str | None:
+    acc = (account_id or "").strip()
+    if not acc or acc == "acc_owner_default":
+        return None
+    safe = "".join(ch for ch in acc if ch.isalnum() or ch in ("_", "-"))[:48]
+    return safe or None
+
+
+def get_profile_dir(platform: str, *, account_id: str | None = None) -> Path:
     base = Path(runtime_config.runa_browser_profiles_dir).expanduser()
     safe_plat = platform.strip().lower()
+    acc_seg = _safe_account_segment(account_id)
+    if acc_seg:
+        return base / "accounts" / acc_seg / safe_plat
     return base / safe_plat
 
 
-def profile_exists_on_disk(platform: str) -> bool:
-    p = get_profile_dir(platform)
+def profile_exists_on_disk(platform: str, *, account_id: str | None = None) -> bool:
+    p = get_profile_dir(platform, account_id=account_id)
     if not p.is_dir():
         return False
     return (p / ".runa_authorized").is_file()
 
 
-def playwright_availability() -> dict[str, Any]:
+def playwright_availability(*, account_id: str | None = None) -> dict[str, Any]:
     available = False
     try:
         import playwright.async_api  # noqa: F401
@@ -111,11 +122,17 @@ def playwright_availability() -> dict[str, Any]:
     except Exception:
         available = False
 
-    profile_status = {p: profile_exists_on_disk(p) for p in SUPPORTED_PLATFORMS}
+    profile_status = {
+        p: profile_exists_on_disk(p, account_id=account_id) for p in SUPPORTED_PLATFORMS
+    }
+    base_dir = Path(runtime_config.runa_browser_profiles_dir).expanduser()
+    acc_seg = _safe_account_segment(account_id)
+    effective_dir = (base_dir / "accounts" / acc_seg) if acc_seg else base_dir
     return {
         "available": available,
         "headless": runtime_config.playwright_headless,
-        "profiles_dir": str(Path(runtime_config.runa_browser_profiles_dir).expanduser()),
+        "account_id": account_id or "acc_owner_default",
+        "profiles_dir": str(effective_dir),
         "isolated_profiles": len(SUPPORTED_PLATFORMS),
         "initialized_profiles": sum(1 for v in profile_status.values() if v),
         "profiles": profile_status,
@@ -162,13 +179,15 @@ def detect_auth_or_captcha_wall(
 async def open_platform_page(
     platform: str,
     *,
+    account_id: str | None = None,
     headless: bool | None = None,
     timeout_ms: int = 8000,
 ) -> AsyncIterator[Any]:
     """Open an isolated persistent Playwright Chromium page serialized safely for 1C2G hosts."""
     plat = platform.strip().lower()
-    lock = _PLATFORM_LOCKS.setdefault(plat, asyncio.Lock())
-    profile_dir = get_profile_dir(plat)
+    lock_key = f"{_safe_account_segment(account_id) or 'owner'}:{plat}"
+    lock = _PLATFORM_LOCKS.setdefault(lock_key, asyncio.Lock())
+    profile_dir = get_profile_dir(plat, account_id=account_id)
     profile_dir.mkdir(parents=True, exist_ok=True)
     use_headless = runtime_config.playwright_headless if headless is None else headless
 
@@ -197,26 +216,32 @@ async def open_platform_page(
                 await context.close()
 
 
-async def check_platform_live_session(platform: str) -> dict[str, Any]:
+async def check_platform_live_session(
+    platform: str,
+    *,
+    account_id: str | None = None,
+) -> dict[str, Any]:
     """Non-intrusively inspect whether a platform's isolated Playwright profile is initialized and reachable."""
     plat = platform.strip().lower()
-    p_dir = get_profile_dir(plat)
-    initialized = profile_exists_on_disk(plat)
+    p_dir = get_profile_dir(plat, account_id=account_id)
+    initialized = profile_exists_on_disk(plat, account_id=account_id)
     login_url = PLATFORM_LOGIN_URLS.get(plat, "")
     home_url = PLATFORM_HOME_URLS.get(plat, "")
+    acc_flag = f" --account {account_id}" if _safe_account_segment(account_id) else ""
 
     if not initialized:
         return {
             "platform": plat,
+            "account_id": account_id or "acc_owner_default",
             "profile_dir": str(p_dir),
             "profile_initialized": False,
             "session_status": "EXPIRED",
-            "message": f"尚未初始化 {plat} 隔离浏览器登录态，请运行 `python scripts/login_platform.py --platform {plat}` 扫码登录。",
+            "message": f"尚未初始化 {plat} 隔离浏览器登录态，请运行 `python scripts/login_platform.py --platform {plat}{acc_flag}` 扫码登录。",
             "login_url": login_url,
         }
 
     try:
-        async with open_platform_page(plat, headless=True, timeout_ms=12000) as page:
+        async with open_platform_page(plat, account_id=account_id, headless=True, timeout_ms=12000) as page:
             await page.goto(home_url, wait_until="domcontentloaded", timeout=12000)
             await page.wait_for_timeout(1200)
             title = await page.title()
@@ -225,6 +250,7 @@ async def check_platform_live_session(platform: str) -> dict[str, Any]:
             if wall.detected:
                 return {
                     "platform": plat,
+                    "account_id": account_id or "acc_owner_default",
                     "profile_dir": str(p_dir),
                     "profile_initialized": True,
                     "session_status": "LOCKED_CAPTCHA" if wall.kind == "CAPTCHA_REQUIRED" else "EXPIRED",
@@ -235,6 +261,7 @@ async def check_platform_live_session(platform: str) -> dict[str, Any]:
                 }
             return {
                 "platform": plat,
+                "account_id": account_id or "acc_owner_default",
                 "profile_dir": str(p_dir),
                 "profile_initialized": True,
                 "session_status": "AUTHORIZED",
@@ -246,6 +273,7 @@ async def check_platform_live_session(platform: str) -> dict[str, Any]:
     except Exception as exc:
         return {
             "platform": plat,
+            "account_id": account_id or "acc_owner_default",
             "profile_dir": str(p_dir),
             "profile_initialized": initialized,
             "session_status": "EXPIRED",

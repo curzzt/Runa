@@ -103,17 +103,45 @@ class MemorySaveRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     content: str = Field(..., min_length=1, max_length=400)
-    sender_id: str = "wxid_runa_owner_01"
-    conversation_id: str = "conv_wechat_primary"
+    sender_id: str | None = None
+    conversation_id: str | None = None
     memory_key: str | None = None
     category: str = "PREFERENCE"
+
+
+class AccountRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    username: str = Field(..., min_length=2, max_length=40)
+    password: str = Field(..., min_length=4, max_length=128)
+    display_name: str | None = Field(default=None, max_length=120)
+    wecom_user_id: str | None = Field(default=None, max_length=128)
+    wechat_wxid: str | None = Field(default=None, max_length=128)
+
+
+class AccountLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class WeChatSlotCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    channel_type: str = "OPENCLAW_WEIXIN"  # OPENCLAW_WEIXIN | WECOM
+    slot_label: str = Field(..., min_length=1, max_length=120)
+    external_user_id: str | None = Field(default=None, max_length=128)
+    bridge_url: str | None = Field(default=None, max_length=255)
+    account_id: str | None = None
+    isolated_conversation: bool = False
 
 
 class WeChatSendMessageRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    sender_id: str = "wxid_runa_owner_01"
-    conversation_id: str = "conv_wechat_primary"
+    sender_id: str | None = None
+    conversation_id: str | None = None
     channel: str = "WECHAT"
     msg_type: str = "TEXT"
     content: str = Field(..., min_length=1)
@@ -127,6 +155,7 @@ class OpenClawWebhookRequest(BaseModel):
     event: str = "message.receive"
     external_msg_id: str
     from_wxid: str = "wxid_runa_owner_01"
+    slot_id: str | None = None
     msg_type: str = "text"
     text: str
     timestamp: int | None = None
@@ -138,6 +167,7 @@ class PairingActionRequest(BaseModel):
 
     action: str = "GENERATE_QR"  # GENERATE_QR | CONFIRM_PAIRING | DISCONNECT
     account_alias: str = "wxid_runa_owner_01"
+    slot_id: str | None = None
 
 
 

@@ -1,7 +1,13 @@
-import { CheckCircle2, QrCode, RefreshCw, Send, ShieldCheck, Unplug, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { CheckCircle2, Plus, QrCode, RefreshCw, Send, ShieldCheck, Trash2, Unplug, Users, X } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
 import { runaApi } from '../../api/client'
-import type { GatewayMode, WeChatPairingStatus, WeComStatus } from '../../types/runa'
+import type {
+  AccountProfile,
+  GatewayMode,
+  WeChatChannelSlot,
+  WeChatPairingStatus,
+  WeComStatus,
+} from '../../types/runa'
 import { formatIsoTime } from '../../utils/format'
 import { StatusBadge } from '../common/StatusBadge'
 
@@ -38,18 +44,49 @@ export function WeChatGatewayModal({
   const [wecomDefaultUser, setWecomDefaultUser] = useState('')
   const [wecomFeedback, setWecomFeedback] = useState<string | null>(null)
 
+  // Multi-account & multi-slot state
+  const [slots, setSlots] = useState<WeChatChannelSlot[]>([])
+  const [accounts, setAccounts] = useState<AccountProfile[]>([])
+  const [slotBusyId, setSlotBusyId] = useState<string | null>(null)
+  const [slotFeedback, setSlotFeedback] = useState<string | null>(null)
+
+  // New OpenClaw slot form
+  const [newOcLabel, setNewOcLabel] = useState('')
+  const [newOcBridgeUrl, setNewOcBridgeUrl] = useState('')
+  const [newOcAccountId, setNewOcAccountId] = useState('')
+  const [newOcIsolated, setNewOcIsolated] = useState(true)
+
+  // New WeCom member binding form
+  const [newWecomUid, setNewWecomUid] = useState('')
+  const [newWecomLabel, setNewWecomLabel] = useState('')
+  const [newWecomAccountId, setNewWecomAccountId] = useState('')
+
   const wecomCallbackUrl = `${
     typeof window !== 'undefined' ? window.location.origin : 'https://your-domain.com'
   }/api/v1/wechat/wecom/callback`
 
+  const refreshSlotsAndAccounts = useCallback(async () => {
+    try {
+      const [slotList, accList] = await Promise.all([
+        runaApi.listWeChatSlots(true).catch(() => runaApi.listWeChatSlots(false)),
+        runaApi.listAccounts().catch(() => []),
+      ])
+      setSlots(slotList)
+      setAccounts(accList)
+    } catch {
+      // keep previous snapshot
+    }
+  }, [])
+
   useEffect(() => {
     if (!open) return
+    void refreshSlotsAndAccounts().then(() => setSlotFeedback(null))
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose])
+  }, [open, onClose, refreshSlotsAndAccounts])
 
   useEffect(() => {
     if (!open || gatewayMode !== 'openclaw' || !onRefreshPairing) return
@@ -76,14 +113,111 @@ export function WeChatGatewayModal({
 
   if (!open) return null
 
+  const openClawSlots = slots.filter((s) => s.channel_type === 'OPENCLAW_WEIXIN')
+  const wecomSlots = slots.filter((s) => s.channel_type === 'WECOM')
+
   const handleAction = async (
     action: 'GENERATE_QR' | 'CONFIRM_PAIRING' | 'DISCONNECT',
   ) => {
     setBusy(true)
     try {
       await onPairingAction(action)
+      await refreshSlotsAndAccounts()
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleCreateOpenClawSlot = async () => {
+    const label = newOcLabel.trim()
+    if (!label) {
+      setSlotFeedback('请填写新个人微信号槽位名称（例如：工作号 / 家人号）')
+      return
+    }
+    setSlotBusyId('create-openclaw')
+    setSlotFeedback(null)
+    try {
+      const created = await runaApi.createWeChatSlot({
+        channel_type: 'OPENCLAW_WEIXIN',
+        slot_label: label,
+        bridge_url: newOcBridgeUrl.trim() || undefined,
+        account_id: newOcAccountId || undefined,
+        isolated_conversation: newOcIsolated,
+      })
+      setNewOcLabel('')
+      setNewOcBridgeUrl('')
+      await refreshSlotsAndAccounts()
+      setSlotFeedback(`已新增个人微信槽位「${created.slot_label}」，可点击「获取二维码」完成扫码配对。`)
+    } catch (err) {
+      setSlotFeedback(err instanceof Error ? err.message : '新增个人微信槽位失败')
+    } finally {
+      setSlotBusyId(null)
+    }
+  }
+
+  const handleSlotPairing = async (
+    slot: WeChatChannelSlot,
+    action: 'GENERATE_QR' | 'CONFIRM_PAIRING' | 'DISCONNECT',
+  ) => {
+    setSlotBusyId(slot.id)
+    setSlotFeedback(null)
+    try {
+      const updated = await runaApi.pairWeChatSlot(slot.id, action, slot.slot_label)
+      await refreshSlotsAndAccounts()
+      setSlotFeedback(
+        action === 'GENERATE_QR'
+          ? `槽位「${updated.slot_label}」已生成独立扫码会话（${updated.qr_session_id || '就绪'}）。`
+          : action === 'CONFIRM_PAIRING'
+            ? `槽位「${updated.slot_label}」已确认连接：${updated.bound_account || updated.external_user_id}`
+            : `槽位「${updated.slot_label}」已断开连接。`,
+      )
+    } catch (err) {
+      setSlotFeedback(err instanceof Error ? err.message : '操作槽位失败')
+    } finally {
+      setSlotBusyId(null)
+    }
+  }
+
+  const handleDeleteSlot = async (slot: WeChatChannelSlot) => {
+    setSlotBusyId(slot.id)
+    setSlotFeedback(null)
+    try {
+      await runaApi.deleteWeChatSlot(slot.id)
+      await refreshSlotsAndAccounts()
+      setSlotFeedback(`已移除通道槽位「${slot.slot_label}」`)
+    } catch (err) {
+      setSlotFeedback(err instanceof Error ? err.message : '删除槽位失败')
+    } finally {
+      setSlotBusyId(null)
+    }
+  }
+
+  const handleCreateWeComSlot = async () => {
+    const uid = newWecomUid.trim()
+    if (!uid) {
+      setWecomFeedback('请输入要绑定的企业微信成员 UserID（例如 ZhangSan）')
+      return
+    }
+    setSlotBusyId('create-wecom')
+    setWecomFeedback(null)
+    try {
+      const created = await runaApi.createWeChatSlot({
+        channel_type: 'WECOM',
+        slot_label: newWecomLabel.trim() || `企微成员 ${uid}`,
+        external_user_id: uid,
+        account_id: newWecomAccountId || undefined,
+        isolated_conversation: false,
+      })
+      setNewWecomUid('')
+      setNewWecomLabel('')
+      await refreshSlotsAndAccounts()
+      setWecomFeedback(
+        `已将企微成员「${created.external_user_id}」绑定至账号「${created.account_name || created.account_id}」。`,
+      )
+    } catch (err) {
+      setWecomFeedback(err instanceof Error ? err.message : '绑定企微成员失败')
+    } finally {
+      setSlotBusyId(null)
     }
   }
 
@@ -339,6 +473,184 @@ export function WeChatGatewayModal({
             </div>
           )}
 
+          {gatewayMode === 'openclaw' && (
+            <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span className="text-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Users size={14} />
+                  <span>多个人微信号槽位（已配置 {openClawSlots.length} 个）</span>
+                </span>
+                <span className="text-meta">支持同时接入多个个人微信号，消息、记忆与任务各自隔离</span>
+              </div>
+
+              {slotFeedback && (
+                <div className="text-meta" style={{ color: 'var(--jade-700)', fontWeight: 600 }}>
+                  {slotFeedback}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {openClawSlots.map((slot) => {
+                  const slotBusy = slotBusyId === slot.id
+                  return (
+                    <div
+                      key={slot.id}
+                      style={{
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 10,
+                        padding: '10px 12px',
+                        background: 'var(--surface-card)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 13 }}>{slot.slot_label}</strong>
+                          <StatusBadge status={slot.pairing_status} />
+                          <span className="text-meta mono-tabular">
+                            归属账号：{slot.account_name || slot.account_id}
+                          </span>
+                        </div>
+                        <span className="text-meta mono-tabular">会话：{slot.conversation_id}</span>
+                      </div>
+
+                      <div className="text-meta mono-tabular">
+                        标识：{slot.bound_account || slot.external_user_id}
+                        {slot.bridge_url ? ` · 桥接地址：${slot.bridge_url}` : ''}
+                      </div>
+
+                      {slot.pairing_status === 'AWAITING_SCAN' && (slot.qr_image_data_url || slot.qr_code_url) && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                          {slot.qr_image_data_url && (
+                            <img
+                              src={slot.qr_image_data_url}
+                              alt={`槽位 ${slot.slot_label} 扫码二维码`}
+                              style={{ width: 96, height: 96, borderRadius: 6, border: '1px solid var(--border-subtle)' }}
+                            />
+                          )}
+                          {slot.qr_code_url && (
+                            <span className="text-meta mono-tabular" style={{ wordBreak: 'break-all' }}>
+                              扫码会话：{slot.qr_code_url}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-wechat"
+                          disabled={slotBusy}
+                          onClick={() => void handleSlotPairing(slot, 'GENERATE_QR')}
+                        >
+                          <QrCode size={12} />
+                          <span>获取二维码</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          disabled={slotBusy}
+                          onClick={() => void handleSlotPairing(slot, 'CONFIRM_PAIRING')}
+                        >
+                          <CheckCircle2 size={12} />
+                          <span>确认配对</span>
+                        </button>
+                        {slot.pairing_status === 'CONNECTED' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={slotBusy}
+                            onClick={() => void handleSlotPairing(slot, 'DISCONNECT')}
+                          >
+                            <Unplug size={12} />
+                            <span>断开</span>
+                          </button>
+                        )}
+                        {slot.id !== 'wcb_owner_primary' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger-outline"
+                            disabled={slotBusy}
+                            onClick={() => void handleDeleteSlot(slot)}
+                          >
+                            <Trash2 size={12} />
+                            <span>删除</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              <div
+                style={{
+                  borderTop: '1px dashed var(--border-subtle)',
+                  paddingTop: 10,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <span className="text-meta" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
+                  + 新增个人微信号槽位
+                </span>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    type="text"
+                    className="input-control"
+                    placeholder="槽位名称，例如：工作微信号 / 家人号"
+                    value={newOcLabel}
+                    onChange={(e) => setNewOcLabel(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="独立 OpenClaw Bridge URL（可选）"
+                    value={newOcBridgeUrl}
+                    onChange={(e) => setNewOcBridgeUrl(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  {accounts.length > 1 && (
+                    <select
+                      className="input-control"
+                      style={{ maxWidth: 220 }}
+                      value={newOcAccountId}
+                      onChange={(e) => setNewOcAccountId(e.target.value)}
+                    >
+                      <option value="">归属当前登录账号</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.display_name} (@{acc.username})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={newOcIsolated}
+                      onChange={(e) => setNewOcIsolated(e.target.checked)}
+                    />
+                    <span>分配独立对话流与记忆上下文</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={slotBusyId === 'create-openclaw'}
+                    onClick={() => void handleCreateOpenClawSlot()}
+                  >
+                    <Plus size={13} />
+                    <span>{slotBusyId === 'create-openclaw' ? '创建中...' : '新增个人微信槽位'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {gatewayMode === 'wecom' && (
             <div className="subtle-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -435,12 +747,12 @@ export function WeChatGatewayModal({
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <div className="form-field">
-                  <label className="form-label" htmlFor="input-wecom-allow">允许的用户 ID 白名单（逗号分隔）</label>
+                  <label className="form-label" htmlFor="input-wecom-allow">允许的用户 ID 白名单（逗号分隔，留空允许全员）</label>
                   <input
                     id="input-wecom-allow"
                     type="text"
                     className="input-control mono-tabular"
-                    placeholder="ZhangSan"
+                    placeholder="ZhangSan,LiSi,WangWu"
                     value={wecomAllowedUsers}
                     onChange={(e) => setWecomAllowedUsers(e.target.value)}
                   />
@@ -492,6 +804,107 @@ export function WeChatGatewayModal({
                   <Send size={13} />
                   <span>发送测试消息到微信</span>
                 </button>
+              </div>
+
+              <div
+                style={{
+                  borderTop: '1px dashed var(--border-subtle)',
+                  paddingTop: 10,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <span className="text-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Users size={14} />
+                    <span>企业微信多成员隔离绑定（已绑定 {wecomSlots.length} 人）</span>
+                  </span>
+                  <span className="text-meta">
+                    未手动绑定的白名单成员首次发消息时，也会自动创建独立隔离账号与对话上下文
+                  </span>
+                </div>
+
+                {wecomSlots.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {wecomSlots.map((slot) => (
+                      <div
+                        key={slot.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border-subtle)',
+                          background: 'var(--surface-card)',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <strong className="mono-tabular" style={{ fontSize: 13 }}>
+                            {slot.external_user_id}
+                          </strong>
+                          <span className="text-meta">→ {slot.account_name || slot.account_id}</span>
+                          <span className="text-meta mono-tabular">会话：{slot.conversation_id}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger-outline"
+                          disabled={slotBusyId === slot.id}
+                          onClick={() => void handleDeleteSlot(slot)}
+                        >
+                          <Trash2 size={12} />
+                          <span>解绑</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    type="text"
+                    className="input-control mono-tabular"
+                    placeholder="企微成员 UserID（例如 LiSi）"
+                    value={newWecomUid}
+                    onChange={(e) => setNewWecomUid(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="input-control"
+                    placeholder="备注名称（可选，如 李四）"
+                    value={newWecomLabel}
+                    onChange={(e) => setNewWecomLabel(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {accounts.length > 1 && (
+                    <select
+                      className="input-control"
+                      style={{ maxWidth: 220 }}
+                      value={newWecomAccountId}
+                      onChange={(e) => setNewWecomAccountId(e.target.value)}
+                    >
+                      <option value="">绑定到当前登录账号</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.display_name} (@{acc.username})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    disabled={slotBusyId === 'create-wecom'}
+                    onClick={() => void handleCreateWeComSlot()}
+                  >
+                    <Plus size={13} />
+                    <span>{slotBusyId === 'create-wecom' ? '绑定中...' : '绑定企微成员到账号'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

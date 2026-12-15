@@ -53,6 +53,9 @@ class Task(Base):
     sender_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default="wxid_runa_owner_01"
     )
+    account_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True, default="acc_owner_default"
+    )
     intent_type: Mapped[str] = mapped_column(
         String(64), nullable=False, default="GENERAL"
     )
@@ -490,6 +493,9 @@ class ChatMessage(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    account_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True, default="acc_owner_default"
+    )
     conversation_id: Mapped[str] = mapped_column(
         String(64), nullable=False, default="conv_wechat_primary"
     )
@@ -565,4 +571,71 @@ class UserMemory(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
     )
+
+
+class Account(Base):
+    """Multi-account user principal with isolated conversations, memory, tasks, and platform profiles."""
+
+    __tablename__ = "accounts"
+    __table_args__ = (
+        CheckConstraint("role IN ('OWNER', 'MEMBER')", name="chk_accounts_role"),
+        Index("idx_accounts_username", "username"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="MEMBER")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    default_conversation_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
+    )
+
+
+class WeChatChannelBinding(Base):
+    """Multi-slot WeChat / WeCom channel binding mapping external IDs & OpenClaw slots to Accounts."""
+
+    __tablename__ = "wechat_channel_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "channel_type", "external_user_id", name="uq_wechat_channel_ext_user"
+        ),
+        Index("idx_wechat_bindings_account", "account_id", "channel_type"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    channel_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="OPENCLAW_WEIXIN"
+    )  # OPENCLAW_WEIXIN | WECOM | WECHAT_SANDBOX
+    external_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    slot_label: Mapped[str] = mapped_column(String(128), nullable=False, default="微信通道")
+    bridge_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pairing_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="DISCONNECTED"
+    )  # CONNECTED | AWAITING_SCAN | DISCONNECTED
+    bound_account: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    qr_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    qr_code_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    qr_image_data_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conversation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
+    )
+
 

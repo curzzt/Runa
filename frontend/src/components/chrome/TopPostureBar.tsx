@@ -6,6 +6,7 @@ import {
   Settings2,
   ShieldCheck,
   Sparkles,
+  Users,
 } from 'lucide-react'
 import type {
   SystemConfig,
@@ -24,6 +25,8 @@ interface TopPostureBarProps {
   tasksCount: number
   quotesCount: number
   skillsAndMonitorsCount: number
+  activeAccountName?: string
+  onOpenAccountModal?: () => void
   onOpenModelConfig: () => void
   onOpenWeChatGateway: () => void
 }
@@ -53,6 +56,8 @@ export function TopPostureBar({
   tasksCount,
   quotesCount,
   skillsAndMonitorsCount,
+  activeAccountName,
+  onOpenAccountModal,
   onOpenModelConfig,
   onOpenWeChatGateway,
 }: TopPostureBarProps) {
@@ -189,6 +194,18 @@ export function TopPostureBar({
         </div>
 
         <div className="os-topbar-actions">
+          {onOpenAccountModal && (
+            <button
+              id="btn-open-account-switcher"
+              type="button"
+              className="btn btn-sm btn-subtle"
+              onClick={onOpenAccountModal}
+              title="切换账号、注册成员或查看平台隔离登录态"
+            >
+              <Users size={13} />
+              <span>{activeAccountName || '主控账号'}</span>
+            </button>
+          )}
           <button
             id="btn-open-wechat-gateway"
             type="button"

@@ -86,14 +86,18 @@ async def _emit_wechat_message(
     task_id: str | None = None,
     approval_id: str | None = None,
     conversation_id: str = "conv_wechat_primary",
+    account_id: str | None = None,
     channel: str = "WECHAT",
     direction: str = "OUTBOUND",
     sender_id: str = "runa_agent_os",
     external_msg_id: str | None = None,
     push_to_user: str | None = None,
 ) -> ChatMessage:
+    task_obj: Task | None = db.get(Task, task_id) if task_id else None
+    resolved_account_id = account_id or (task_obj.account_id if task_obj is not None else None) or "acc_owner_default"
     msg = ChatMessage(
         id=new_id("msg"),
+        account_id=resolved_account_id,
         conversation_id=conversation_id,
         channel=channel,
         direction=direction,
@@ -113,16 +117,16 @@ async def _emit_wechat_message(
     # Automatically push outbound replies, quotes, approvals, receipts & alerts to WeCom -> Personal WeChat
     if direction == "OUTBOUND" and wecom_client.is_push_configured and msg_type != "PROGRESS_CARD":
         target_user = push_to_user
-        if not target_user and task_id:
-            t = db.get(Task, task_id)
-            if t is not None and t.source_channel == "WECOM" and t.sender_id:
-                target_user = t.sender_id
-        await wecom_client.push_runa_outbound_message(
-            msg_type=msg_type,
-            content=content,
-            card_payload=card_payload,
-            to_user=target_user,
-        )
+        if not target_user and task_obj is not None and task_obj.source_channel == "WECOM" and task_obj.sender_id:
+            target_user = task_obj.sender_id
+        # Isolate non-owner accounts: only push to WeCom when target_user is resolved for that account/message
+        if target_user or resolved_account_id == "acc_owner_default":
+            await wecom_client.push_runa_outbound_message(
+                msg_type=msg_type,
+                content=content,
+                card_payload=card_payload,
+                to_user=target_user,
+            )
     return msg
 
 
@@ -179,6 +183,7 @@ async def create_and_run_task(
     source_channel: str = "WECHAT",
     sender_id: str = "wxid_runa_owner_01",
     conversation_id: str = "conv_wechat_primary",
+    account_id: str = "acc_owner_default",
     inbound_message_id: str | None = None,
     explicit_budget: float | None = None,
     scenario_type: str | None = None,
@@ -201,10 +206,11 @@ async def create_and_run_task(
     )
 
     # Capture explicit durable preferences and load active session memory before creating the new task
+    mem_user_key = account_id if (account_id and account_id != "acc_owner_default") else sender_id
     try:
         extract_and_save_explicit_preferences(
             db,
-            sender_id=sender_id,
+            sender_id=mem_user_key,
             conversation_id=conversation_id,
             text=raw_input,
         )
@@ -220,7 +226,7 @@ async def create_and_run_task(
     )
     user_prefs = load_user_preferences(
         db,
-        sender_id=sender_id,
+        sender_id=mem_user_key,
         conversation_id=conversation_id,
     )
     preferences_prompt = format_preferences_prompt(user_prefs)
@@ -237,6 +243,7 @@ async def create_and_run_task(
         raw_input=raw_input,
         source_channel=source_channel,
         sender_id=sender_id,
+        account_id=account_id or "acc_owner_default",
         intent_type="GENERAL",
         status="CREATED",
         priority="NORMAL",

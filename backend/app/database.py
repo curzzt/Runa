@@ -108,8 +108,35 @@ class DatabaseManager:
                 raise
 
         Base.metadata.create_all(bind=self.engine)
+        self._ensure_multi_account_columns()
         with self.session_scope() as db:
+            from app.core.accounts import ensure_default_owner_account
+
+            ensure_default_owner_account(db)
             seed_initial_data(db)
+
+    def _ensure_multi_account_columns(self) -> None:
+        """Idempotently add account_id column to existing PG/SQLite tables without downtime."""
+        tables = ("tasks", "chat_messages")
+        with self.engine.begin() as conn:
+            for tbl in tables:
+                if self.engine_kind == "sqlite":
+                    cols = {
+                        row[1]
+                        for row in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()
+                    }
+                    if "account_id" not in cols:
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE {tbl} ADD COLUMN account_id VARCHAR(36) DEFAULT 'acc_owner_default'"
+                            )
+                        )
+                else:
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS account_id VARCHAR(36) DEFAULT 'acc_owner_default'"
+                        )
+                    )
 
     def ping(self) -> tuple[bool, float]:
         t0 = time.perf_counter()

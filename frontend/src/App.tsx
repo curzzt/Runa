@@ -1,7 +1,8 @@
 import { LayoutDashboard, MessageSquare, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ApiError, runaApi } from './api/client'
+import { ApiError, runaApi, setAuthToken } from './api/client'
 import { TopPostureBar } from './components/chrome/TopPostureBar'
+import { AccountSwitcherModal } from './components/overlays/AccountSwitcherModal'
 import { ModelConfigDrawer } from './components/overlays/ModelConfigDrawer'
 import { WeChatGatewayModal } from './components/overlays/WeChatGatewayModal'
 import { NodesView } from './components/views/NodesView'
@@ -15,6 +16,7 @@ import {
 } from './components/wechat/WeChatCompanionPane'
 import { useWebSocketEvents } from './hooks/useWebSocketEvents'
 import type {
+  AccountProfile,
   Approval,
   AuditLogRecord,
   ChatMessage,
@@ -68,8 +70,10 @@ export function App() {
   const [gatewayMode, setGatewayMode] = useState<GatewayMode>('openclaw')
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false)
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false)
+  const [accountModalOpen, setAccountModalOpen] = useState(false)
 
   // Core runtime domain slices
+  const [activeAccount, setActiveAccount] = useState<AccountProfile | null>(null)
   const [health, setHealth] = useState<SystemHealth | null>(null)
   const [config, setConfig] = useState<SystemConfig | null>(null)
   const [pairing, setPairing] = useState<WeChatPairingStatus | null>(null)
@@ -160,6 +164,21 @@ export function App() {
 
   const refreshCoreData = useCallback(
     async (overrideTaskId?: string | null) => {
+      try {
+        const meRes = await runaApi.getMyAccount()
+        setActiveAccount(meRes.account)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthToken(null)
+          try {
+            const fallbackMe = await runaApi.getMyAccount()
+            setActiveAccount(fallbackMe.account)
+          } catch {
+            // ignore
+          }
+        }
+      }
+
       const results = await Promise.allSettled([
         runaApi.getHealth(),
         runaApi.getConfig(),
@@ -178,13 +197,18 @@ export function App() {
       if (results[2].status === 'fulfilled') setPairing(results[2].value)
       if (results[3].status === 'fulfilled') setMessages(results[3].value)
 
-      let activeId = overrideTaskId ?? selectedTaskIdRef.current
+      let activeId = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current
       if (results[4].status === 'fulfilled') {
         const loadedTasks = results[4].value
         setTasks(loadedTasks)
-        if (!activeId && loadedTasks.length > 0) {
+        const activeStillValid = activeId ? loadedTasks.some((t) => t.id === activeId) : false
+        if ((!activeId || !activeStillValid) && loadedTasks.length > 0) {
           activeId = loadedTasks[0].id
           setSelectedTaskId(activeId)
+        } else if (loadedTasks.length === 0) {
+          activeId = null
+          setSelectedTaskId(null)
+          setSelectedTaskDetail(null)
         } else if (overrideTaskId) {
           setSelectedTaskId(overrideTaskId)
         }
@@ -199,6 +223,19 @@ export function App() {
       await fetchTaskAndQuotes(activeId ?? null)
     },
     [fetchTaskAndQuotes],
+  )
+
+  const handleAccountChanged = useCallback(
+    async (nextAccount: AccountProfile) => {
+      setActiveAccount(nextAccount)
+      setSelectedTaskId(null)
+      setSelectedTaskDetail(null)
+      setMessages([])
+      setTasks([])
+      await refreshCoreData(null)
+      pushToast(`已切换工作区至账号「${nextAccount.display_name}」`, 'success')
+    },
+    [pushToast, refreshCoreData],
   )
 
   useEffect(() => {
@@ -822,6 +859,8 @@ export function App() {
           tasksCount={tasks.length}
           quotesCount={quotesBundle.quotes.length}
           skillsAndMonitorsCount={skills.length + monitors.length}
+          activeAccountName={activeAccount?.display_name}
+          onOpenAccountModal={() => setAccountModalOpen(true)}
           onOpenModelConfig={() => setModelDrawerOpen(true)}
           onOpenWeChatGateway={() => setGatewayModalOpen(true)}
         />
@@ -956,6 +995,17 @@ export function App() {
         onSaveConfig={handleSaveModelConfig}
         onProbeHealth={handleProbeHealth}
         onClose={() => setModelDrawerOpen(false)}
+      />
+
+      <AccountSwitcherModal
+        open={accountModalOpen}
+        activeAccount={activeAccount}
+        onAccountChanged={handleAccountChanged}
+        onOpenGatewayModal={() => {
+          setAccountModalOpen(false)
+          setGatewayModalOpen(true)
+        }}
+        onClose={() => setAccountModalOpen(false)}
       />
 
       {toasts.length > 0 && (

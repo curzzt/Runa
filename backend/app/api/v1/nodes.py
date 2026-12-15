@@ -8,11 +8,12 @@ from fastapi import APIRouter, Body, Depends, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.accounts import get_current_account
 from app.core.sentinel import record_audit_log
 from app.database import get_db
 from app.infra.redis_store import redis_store
 from app.infra.ws_hub import ws_hub
-from app.models.entities import DeviceNode
+from app.models.entities import Account, DeviceNode
 from app.schemas.contracts import (
     DeviceNodeCreateRequest,
     NodeToggleSessionRequest,
@@ -180,9 +181,10 @@ async def update_node(
 @router.post("/{node_id}/check-live-session")
 async def check_node_live_session(
     node_id: str,
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Probe the real isolated Playwright profile on disk and update node session status."""
+    """Probe the real isolated Playwright profile on disk for the active account."""
     from app.executors.browser_pool import check_platform_live_session
 
     node = db.get(DeviceNode, node_id)
@@ -193,7 +195,7 @@ async def check_node_live_session(
             message=f"未找到执行节点 {node_id}",
         )
 
-    probe = await check_platform_live_session(node.platform)
+    probe = await check_platform_live_session(node.platform, account_id=current.id)
     ts = now_cst()
     node.session_status = probe["session_status"]
     node.online_status = "ONLINE"

@@ -1,6 +1,9 @@
 import type {
+  AccountMeResponse,
+  AccountProfile,
   Approval,
   AuditLogRecord,
+  AuthTokenResponse,
   ChatMessage,
   DeviceNode,
   InjectionScanResult,
@@ -15,9 +18,35 @@ import type {
   SystemHealth,
   TaskDetail,
   TaskSummary,
+  WeChatChannelSlot,
   WeChatPairingStatus,
   WeComStatus,
 } from '../types/runa'
+
+const AUTH_TOKEN_STORAGE_KEY = 'runa_auth_token'
+
+export function getAuthToken(): string | null {
+  try {
+    return typeof window !== 'undefined'
+      ? window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)
+      : null
+  } catch {
+    return null
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined') return
+    if (token && token.trim()) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim())
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number
@@ -60,6 +89,10 @@ async function requestJson<T>(
   init?: RequestInit,
 ): Promise<T> {
   const headers = new Headers(init?.headers)
+  const token = getAuthToken()
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
@@ -156,16 +189,17 @@ export const runaApi = {
     throw lastErr
   },
 
-  async getWeChatMessages(limit = 80): Promise<ChatMessage[]> {
-    const raw = await requestJson<unknown>(
-      `/api/v1/wechat/messages?conversation_id=conv_wechat_primary&limit=${limit}`,
-    )
+  async getWeChatMessages(limit = 80, conversationId?: string): Promise<ChatMessage[]> {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (conversationId) qs.set('conversation_id', conversationId)
+    const raw = await requestJson<unknown>(`/api/v1/wechat/messages?${qs.toString()}`)
     return unwrapList<ChatMessage>(raw, ['messages', 'chat_messages'])
   },
 
   async sendWeChatMessage(payload: {
     content: string
     sender_id?: string
+    conversation_id?: string
     msg_type?: string
     fault_injection?: string | null
   }): Promise<{
@@ -177,7 +211,8 @@ export const runaApi = {
     return requestJson('/api/v1/wechat/messages', {
       method: 'POST',
       body: JSON.stringify({
-        sender_id: payload.sender_id ?? 'wxid_runa_owner_01',
+        sender_id: payload.sender_id,
+        conversation_id: payload.conversation_id,
         msg_type: payload.msg_type ?? 'TEXT',
         content: payload.content,
         fault_injection: payload.fault_injection ?? null,
@@ -189,6 +224,7 @@ export const runaApi = {
     payload: {
       content: string
       sender_id?: string
+      conversation_id?: string
       msg_type?: string
       fault_injection?: string | null
     },
@@ -203,14 +239,20 @@ export const runaApi = {
     task_id?: string | null
     task_status?: string | null
   }> {
+    const streamHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    }
+    const token = getAuthToken()
+    if (token) {
+      streamHeaders.Authorization = `Bearer ${token}`
+    }
     const res = await fetch('/api/v1/wechat/messages/stream', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
+      headers: streamHeaders,
       body: JSON.stringify({
-        sender_id: payload.sender_id ?? 'wxid_runa_owner_01',
+        sender_id: payload.sender_id,
+        conversation_id: payload.conversation_id,
         msg_type: payload.msg_type ?? 'TEXT',
         content: payload.content,
         fault_injection: payload.fault_injection ?? null,
@@ -699,5 +741,98 @@ export const runaApi = {
     }
     const raw = await requestJson<unknown>(`/api/v1/audit-logs?${params.toString()}`)
     return unwrapList<AuditLogRecord>(raw, ['audit_logs', 'logs'])
+  },
+
+  // --- Multi-Account Management ---
+  async getMyAccount(): Promise<AccountMeResponse> {
+    return requestJson<AccountMeResponse>('/api/v1/accounts/me')
+  },
+
+  async listAccounts(): Promise<AccountProfile[]> {
+    const raw = await requestJson<unknown>('/api/v1/accounts')
+    return unwrapList<AccountProfile>(raw, ['accounts', 'items'])
+  },
+
+  async registerAccount(payload: {
+    username: string
+    password: string
+    display_name?: string
+    wecom_user_id?: string
+    wechat_wxid?: string
+  }): Promise<AuthTokenResponse> {
+    return requestJson<AuthTokenResponse>('/api/v1/accounts/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async loginAccount(payload: {
+    username: string
+    password: string
+  }): Promise<AuthTokenResponse> {
+    return requestJson<AuthTokenResponse>('/api/v1/accounts/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async switchAccount(accountId: string): Promise<AuthTokenResponse> {
+    return requestJson<AuthTokenResponse>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/switch-token`,
+      { method: 'POST' },
+    )
+  },
+
+  async deleteAccount(accountId: string): Promise<{ deleted: boolean; account_id: string }> {
+    return requestJson<{ deleted: boolean; account_id: string }>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  // --- Multi-WeChat / WeCom Channel Slots ---
+  async listWeChatSlots(allAccounts = false): Promise<WeChatChannelSlot[]> {
+    const params = allAccounts ? '?all_accounts=true' : ''
+    const raw = await requestJson<unknown>(`/api/v1/wechat/slots${params}`)
+    return unwrapList<WeChatChannelSlot>(raw, ['slots', 'items'])
+  },
+
+  async createWeChatSlot(payload: {
+    channel_type: 'OPENCLAW_WEIXIN' | 'WECOM'
+    slot_label: string
+    external_user_id?: string
+    bridge_url?: string
+    account_id?: string
+    isolated_conversation?: boolean
+  }): Promise<WeChatChannelSlot> {
+    return requestJson<WeChatChannelSlot>('/api/v1/wechat/slots', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async pairWeChatSlot(
+    slotId: string,
+    action: 'GENERATE_QR' | 'CONFIRM_PAIRING' | 'DISCONNECT',
+    accountAlias?: string,
+  ): Promise<WeChatChannelSlot> {
+    return requestJson<WeChatChannelSlot>(
+      `/api/v1/wechat/slots/${encodeURIComponent(slotId)}/pairing`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          account_alias: accountAlias,
+          slot_id: slotId,
+        }),
+      },
+    )
+  },
+
+  async deleteWeChatSlot(slotId: string): Promise<{ deleted: boolean; slot_id: string }> {
+    return requestJson<{ deleted: boolean; slot_id: string }>(
+      `/api/v1/wechat/slots/${encodeURIComponent(slotId)}`,
+      { method: 'DELETE' },
+    )
   },
 }

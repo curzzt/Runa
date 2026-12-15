@@ -427,3 +427,60 @@ export interface ToastMessage {
   tone: 'success' | 'warn' | 'error'
   text: string
 }
+
+export interface WeChatChannelSlot {
+  id: string
+  account_id: string
+  account_name?: string | null
+  channel_type: 'OPENCLAW_WEIXIN' | 'WECOM' | 'WECHAT_SANDBOX' | string
+  external_user_id: string
+  slot_label: string
+  bridge_url?: string | null
+  pairing_status: 'CONNECTED' | 'AWAITING_SCAN' | 'DISCONNECTED' | string
+  bound_account?: string | null
+  qr_session_id?: string | null
+  qr_code_url?: string | null
+  qr_image_data_url?: string | null
+  conversation_id: string
+  last_heartbeat_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface AccountProfile {
+  id: string
+  username: string
+  display_name: string
+  role: 'OWNER' | 'MEMBER' | string
+  is_active: boolean
+  default_conversation_id: string
+  bindings_count: number
+  bindings: WeChatChannelSlot[]
+  created_at: string
+  updated_at: string
+}
+
+export interface AccountMeResponse {
+  account: AccountProfile
+  memory?: {
+    short_term_turn_count: number
+    short_term_message_count: number
+    max_history_messages: number
+    preferences: Array<{ id: string; key: string; content: string; updated_at: string }>
+  }
+  browser_profiles?: {
+    available: boolean
+    account_id: string
+    profiles_dir: string
+    isolated_profiles: number
+    initialized_profiles: number
+    profiles: Record<string, boolean>
+  }
+}
+
+export interface AuthTokenResponse {
+  access_token: string
+  token_type: string
+  account: AccountProfile
+}
+

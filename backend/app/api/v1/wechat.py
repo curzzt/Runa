@@ -15,6 +15,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import runtime_config, settings
+from app.core.accounts import (
+    DEFAULT_OWNER_ACCOUNT_ID,
+    ensure_default_owner_account,
+    get_current_account,
+    resolve_or_provision_channel_account,
+    serialize_binding,
+)
 from app.core.memory import (
     execute_memory_command,
     get_memory_snapshot,
@@ -29,13 +36,14 @@ from app.infra.kafka_bus import kafka_bus
 from app.infra.redis_store import redis_store
 from app.infra.wecom_client import WeComCryptoError, WeComInboundMessage, wecom_client
 from app.infra.ws_hub import ws_hub
-from app.models.entities import ChatMessage
+from app.models.entities import Account, ChatMessage, WeChatChannelBinding
 from app.schemas.contracts import (
     MemorySaveRequest,
     OpenClawWebhookRequest,
     PairingActionRequest,
     RunaAPIError,
     WeChatSendMessageRequest,
+    WeChatSlotCreateRequest,
     WeComConfigUpdateRequest,
     WeComTestPushRequest,
     serialize_chat_message,
@@ -93,14 +101,71 @@ _PAIRING_STATE: dict[str, Any] = {
 }
 
 
+def _resolve_account_conversation(
+    db: Session,
+    current: Account,
+    requested_conv_id: str | None,
+) -> str:
+    """Resolve an authorized conversation_id for the current account (prevents cross-account reads)."""
+    req_c = (requested_conv_id or "").strip()
+    if not req_c:
+        return current.default_conversation_id
+    if current.role == "OWNER":
+        return req_c
+    if req_c == current.default_conversation_id:
+        return req_c
+    # Allow accessing any conversation belonging to one of this account's own bound WeChat slots
+    own_slot = db.scalar(
+        select(WeChatChannelBinding).where(
+            WeChatChannelBinding.account_id == current.id,
+            WeChatChannelBinding.conversation_id == req_c,
+        )
+    )
+    if own_slot is not None:
+        return req_c
+    return current.default_conversation_id
+
+
+def _resolve_account_sender(current: Account, requested_sender: str | None) -> str:
+    req_s = (requested_sender or "").strip()
+    if current.id == DEFAULT_OWNER_ACCOUNT_ID:
+        return req_s or "wxid_runa_owner_01"
+    return current.id
+
+
+def _has_bound_channel_slot(
+    db: Session,
+    *,
+    channel_type: str,
+    external_user_id: str,
+    slot_id: str | None = None,
+) -> bool:
+    if slot_id:
+        slot = db.get(WeChatChannelBinding, slot_id)
+        if slot is not None and slot.channel_type == channel_type:
+            return True
+    ext = (external_user_id or "").strip()
+    if not ext:
+        return False
+    bound = db.scalar(
+        select(WeChatChannelBinding).where(
+            WeChatChannelBinding.channel_type == channel_type,
+            WeChatChannelBinding.external_user_id == ext,
+        )
+    )
+    return bound is not None
+
+
 @router.get("/messages")
 async def list_wechat_messages(
-    conversation_id: str = Query(default="conv_wechat_primary"),
+    conversation_id: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     include_process_cards: bool = Query(default=False),
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    stmt = select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+    conv_id = _resolve_account_conversation(db, current, conversation_id)
+    stmt = select(ChatMessage).where(ChatMessage.conversation_id == conv_id)
     if not include_process_cards:
         stmt = stmt.where(
             ChatMessage.msg_type.notin_(
@@ -120,19 +185,22 @@ async def _handle_memory_command_if_matched(
     conversation_id: str,
     sender_id: str,
     channel: str,
+    account_id: str = DEFAULT_OWNER_ACCOUNT_ID,
     push_wecom: bool = False,
 ) -> tuple[str, ChatMessage] | None:
     cmd = parse_memory_command(text)
     if cmd is None:
         return None
+    mem_user_key = account_id if (account_id and account_id != DEFAULT_OWNER_ACCOUNT_ID) else sender_id
     reply_text = execute_memory_command(
         db,
         cmd,
         conversation_id=conversation_id,
-        sender_id=sender_id,
+        sender_id=mem_user_key,
     )
     out = ChatMessage(
         id=new_id("msg"),
+        account_id=account_id or DEFAULT_OWNER_ACCOUNT_ID,
         conversation_id=conversation_id,
         channel=channel,
         direction="OUTBOUND",
@@ -156,15 +224,19 @@ async def _handle_memory_command_if_matched(
 @router.post("/messages", status_code=status.HTTP_201_CREATED)
 async def post_wechat_message(
     req: WeChatSendMessageRequest,
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    conv_id = _resolve_account_conversation(db, current, req.conversation_id)
+    eff_sender = _resolve_account_sender(current, req.sender_id)
     ts = now_cst()
     inbound = ChatMessage(
         id=new_id("msg"),
-        conversation_id=req.conversation_id,
+        account_id=current.id,
+        conversation_id=conv_id,
         channel=req.channel,
         direction="INBOUND",
-        sender_id=req.sender_id,
+        sender_id=eff_sender,
         msg_type=req.msg_type,
         content=req.content,
         structured_card_json={},
@@ -179,13 +251,14 @@ async def post_wechat_message(
         "WECHAT_MESSAGE_RECEIVED",
         {
             "message_id": inbound.id,
+            "account_id": current.id,
             "channel": req.channel,
-            "sender_id": req.sender_id,
+            "sender_id": eff_sender,
             "msg_type": req.msg_type,
             "content": req.content,
             "received_at": to_iso8601(ts),
         },
-        partition_key=req.sender_id,
+        partition_key=eff_sender,
     )
 
     # Support explicit memory commands (新对话/清空记忆/查看记忆/记住.../忘记...)
@@ -193,9 +266,10 @@ async def post_wechat_message(
         mem_res = await _handle_memory_command_if_matched(
             db,
             text=req.content,
-            conversation_id=req.conversation_id,
-            sender_id=req.sender_id,
+            conversation_id=conv_id,
+            sender_id=eff_sender,
             channel=req.channel,
+            account_id=current.id,
             push_wecom=False,
         )
         if mem_res is not None:
@@ -215,8 +289,9 @@ async def post_wechat_message(
         db,
         raw_input=req.content,
         source_channel=req.channel,
-        sender_id=req.sender_id,
-        conversation_id=req.conversation_id,
+        sender_id=eff_sender,
+        conversation_id=conv_id,
+        account_id=current.id,
         inbound_message_id=inbound.id,
         scenario_type=req.scenario_type,
         fault_injection=req.fault_injection,
@@ -248,18 +323,26 @@ _SSE_HEADERS: dict[str, str] = {
 
 
 @router.post("/messages/stream")
-async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingResponse:
+async def stream_wechat_message(
+    req: WeChatSendMessageRequest,
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
     """Native Server-Sent Events (SSE) streaming endpoint for WeChat dialog replies."""
+    conv_id = _resolve_account_conversation(db, current, req.conversation_id)
+    eff_sender = _resolve_account_sender(current, req.sender_id)
+    acc_id = current.id
 
     async def _event_gen() -> AsyncIterator[str]:
         with db_manager.SessionLocal() as stream_db:
             ts = now_cst()
             inbound = ChatMessage(
                 id=new_id("msg"),
-                conversation_id=req.conversation_id,
+                account_id=acc_id,
+                conversation_id=conv_id,
                 channel=req.channel,
                 direction="INBOUND",
-                sender_id=req.sender_id,
+                sender_id=eff_sender,
                 msg_type=req.msg_type,
                 content=req.content,
                 structured_card_json={},
@@ -277,9 +360,10 @@ async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingRespo
                 mem_res = await _handle_memory_command_if_matched(
                     stream_db,
                     text=req.content,
-                    conversation_id=req.conversation_id,
-                    sender_id=req.sender_id,
+                    conversation_id=conv_id,
+                    sender_id=eff_sender,
                     channel=req.channel,
+                    account_id=acc_id,
                     push_wecom=False,
                 )
                 if mem_res is not None:
@@ -310,8 +394,9 @@ async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingRespo
                     stream_db,
                     raw_input=req.content,
                     source_channel=req.channel,
-                    sender_id=req.sender_id,
-                    conversation_id=req.conversation_id,
+                    sender_id=eff_sender,
+                    conversation_id=conv_id,
+                    account_id=acc_id,
                     inbound_message_id=inbound.id,
                     scenario_type=req.scenario_type,
                     fault_injection=req.fault_injection,
@@ -376,7 +461,16 @@ async def openclaw_weixin_stream(
         )
 
     allowed_users = runtime_config.wechat_allowed_users_list
-    if allowed_users and req.from_wxid not in allowed_users:
+    if (
+        allowed_users
+        and req.from_wxid not in allowed_users
+        and not _has_bound_channel_slot(
+            db,
+            channel_type="OPENCLAW_WEIXIN",
+            external_user_id=req.from_wxid,
+            slot_id=req.slot_id,
+        )
+    ):
         record_audit_log(
             db,
             actor="SENTINEL",
@@ -413,9 +507,17 @@ async def openclaw_weixin_stream(
         from app.infra.wechat_formatter import format_compact_wechat_card
 
         with db_manager.SessionLocal() as stream_db:
+            acc, binding = resolve_or_provision_channel_account(
+                stream_db,
+                channel_type="OPENCLAW_WEIXIN",
+                external_user_id=req.from_wxid,
+                slot_id=req.slot_id,
+            )
+            conv_id = binding.conversation_id
             inbound = ChatMessage(
                 id=new_id("msg"),
-                conversation_id="conv_wechat_primary",
+                account_id=acc.id,
+                conversation_id=conv_id,
                 channel="OPENCLAW_WEIXIN",
                 direction="INBOUND",
                 sender_id=req.from_wxid,
@@ -432,9 +534,10 @@ async def openclaw_weixin_stream(
                 mem_res = await _handle_memory_command_if_matched(
                     stream_db,
                     text=req.text,
-                    conversation_id="conv_wechat_primary",
+                    conversation_id=conv_id,
                     sender_id=req.from_wxid,
                     channel="OPENCLAW_WEIXIN",
+                    account_id=acc.id,
                     push_wecom=False,
                 )
                 if mem_res is not None:
@@ -445,6 +548,8 @@ async def openclaw_weixin_stream(
                         {
                             "accepted": True,
                             "deduplicated": False,
+                            "account_id": acc.id,
+                            "conversation_id": conv_id,
                             "task_id": None,
                             "task_status": "MEMORY_UPDATED",
                             "reply_text": reply_text,
@@ -464,6 +569,8 @@ async def openclaw_weixin_stream(
                     raw_input=req.text,
                     source_channel="OPENCLAW_WEIXIN",
                     sender_id=req.from_wxid,
+                    conversation_id=conv_id,
+                    account_id=acc.id,
                     inbound_message_id=inbound.id,
                     fault_injection=req.fault_injection,
                     emit_wechat_cards=True,
@@ -508,6 +615,8 @@ async def openclaw_weixin_stream(
                 {
                     "accepted": True,
                     "deduplicated": False,
+                    "account_id": acc.id,
+                    "conversation_id": conv_id,
                     "task_id": task.id,
                     "task_status": task.status,
                     "reply_text": reply_text,
@@ -535,7 +644,16 @@ async def openclaw_weixin_webhook(
         )
 
     allowed_users = runtime_config.wechat_allowed_users_list
-    if allowed_users and req.from_wxid not in allowed_users:
+    if (
+        allowed_users
+        and req.from_wxid not in allowed_users
+        and not _has_bound_channel_slot(
+            db,
+            channel_type="OPENCLAW_WEIXIN",
+            external_user_id=req.from_wxid,
+            slot_id=req.slot_id,
+        )
+    ):
         record_audit_log(
             db,
             actor="SENTINEL",
@@ -564,9 +682,18 @@ async def openclaw_weixin_webhook(
             "task_id": existing_msg.related_task_id if existing_msg else None,
         }
 
+    acc, binding = resolve_or_provision_channel_account(
+        db,
+        channel_type="OPENCLAW_WEIXIN",
+        external_user_id=req.from_wxid,
+        slot_id=req.slot_id,
+    )
+    conv_id = binding.conversation_id
+
     inbound = ChatMessage(
         id=new_id("msg"),
-        conversation_id="conv_wechat_primary",
+        account_id=acc.id,
+        conversation_id=conv_id,
         channel="OPENCLAW_WEIXIN",
         direction="INBOUND",
         sender_id=req.from_wxid,
@@ -585,9 +712,10 @@ async def openclaw_weixin_webhook(
         mem_res = await _handle_memory_command_if_matched(
             db,
             text=req.text,
-            conversation_id="conv_wechat_primary",
+            conversation_id=conv_id,
             sender_id=req.from_wxid,
             channel="OPENCLAW_WEIXIN",
+            account_id=acc.id,
             push_wecom=False,
         )
         if mem_res is not None:
@@ -595,6 +723,8 @@ async def openclaw_weixin_webhook(
             return {
                 "accepted": True,
                 "deduplicated": False,
+                "account_id": acc.id,
+                "conversation_id": conv_id,
                 "task_id": None,
                 "task_status": "MEMORY_UPDATED",
                 "reply_text": reply_text,
@@ -605,6 +735,8 @@ async def openclaw_weixin_webhook(
         raw_input=req.text,
         source_channel="OPENCLAW_WEIXIN",
         sender_id=req.from_wxid,
+        conversation_id=conv_id,
+        account_id=acc.id,
         inbound_message_id=inbound.id,
         fault_injection=req.fault_injection,
         emit_wechat_cards=True,
@@ -768,8 +900,10 @@ async def manage_wechat_pairing(req: PairingActionRequest) -> dict[str, Any]:
 async def _process_wecom_inbound_message(
     inbound_msg_id: str,
     wecom_msg: WeComInboundMessage,
+    account_id: str,
+    conversation_id: str,
 ) -> None:
-    """Async background processor for decrypted WeCom messages (avoids 5s WeCom callback timeout)."""
+    """Async background processor for decrypted WeCom messages (isolated per WeCom member account)."""
     try:
         with db_manager.session_scope() as db:
             inbound = db.get(ChatMessage, inbound_msg_id)
@@ -787,9 +921,10 @@ async def _process_wecom_inbound_message(
             mem_res = await _handle_memory_command_if_matched(
                 db,
                 text=text,
-                conversation_id="conv_wechat_primary",
+                conversation_id=conversation_id,
                 sender_id=from_user,
                 channel="WECOM",
+                account_id=account_id,
                 push_wecom=True,
             )
             if mem_res is not None:
@@ -800,7 +935,8 @@ async def _process_wecom_inbound_message(
                 raw_input=text,
                 source_channel="WECOM",
                 sender_id=from_user,
-                conversation_id="conv_wechat_primary",
+                conversation_id=conversation_id,
+                account_id=account_id,
                 inbound_message_id=inbound_msg_id,
                 emit_wechat_cards=True,
                 direct_conclusion_mode=True,
@@ -874,8 +1010,12 @@ async def wecom_callback_receive(
     if wecom_msg.msg_type == "event" and not wecom_msg.content:
         return PlainTextResponse(content="success", status_code=200)
 
-    # Sender allowlist enforcement
-    if not wecom_client.is_user_allowed(wecom_msg.from_user_name):
+    # Sender allowlist enforcement (also auto-allows explicitly bound multi-account WeCom members)
+    if not wecom_client.is_user_allowed(wecom_msg.from_user_name) and not _has_bound_channel_slot(
+        db,
+        channel_type="WECOM",
+        external_user_id=wecom_msg.from_user_name,
+    ):
         record_audit_log(
             db,
             actor="SENTINEL",
@@ -904,9 +1044,18 @@ async def wecom_callback_receive(
     if not runtime_config.wecom_default_to_user and wecom_msg.from_user_name:
         runtime_config.wecom_default_to_user = wecom_msg.from_user_name
 
+    # Resolve or auto-provision isolated Account & conversation_id for this WeCom member
+    acc, binding = resolve_or_provision_channel_account(
+        db,
+        channel_type="WECOM",
+        external_user_id=wecom_msg.from_user_name,
+    )
+    conv_id = binding.conversation_id
+
     inbound = ChatMessage(
         id=new_id("msg"),
-        conversation_id="conv_wechat_primary",
+        account_id=acc.id,
+        conversation_id=conv_id,
         channel="WECOM",
         direction="INBOUND",
         sender_id=wecom_msg.from_user_name,
@@ -924,6 +1073,8 @@ async def wecom_callback_receive(
         "WECOM_MESSAGE_RECEIVED",
         {
             "message_id": inbound.id,
+            "account_id": acc.id,
+            "conversation_id": conv_id,
             "external_msg_id": wecom_msg.msg_id,
             "sender_id": wecom_msg.from_user_name,
             "content": wecom_msg.content,
@@ -932,7 +1083,9 @@ async def wecom_callback_receive(
         partition_key=wecom_msg.from_user_name,
     )
 
-    background_tasks.add_task(_process_wecom_inbound_message, inbound.id, wecom_msg)
+    background_tasks.add_task(
+        _process_wecom_inbound_message, inbound.id, wecom_msg, acc.id, conv_id
+    )
     return PlainTextResponse(content="success", status_code=200)
 
 
@@ -999,34 +1152,276 @@ async def test_wecom_push(req: WeComTestPushRequest) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Multi-Account WeChat / WeCom Channel Slot Management (/api/v1/wechat/slots)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/slots")
+async def list_wechat_slots(
+    include_all: bool = Query(default=False, alias="all"),
+    all_accounts: bool = Query(default=False),
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List OpenClaw personal WeChat slots and WeCom member bindings for the current account (or all for owner)."""
+    ensure_default_owner_account(db)
+    stmt = select(WeChatChannelBinding)
+    if not (current.role == "OWNER" and (include_all or all_accounts)):
+        stmt = stmt.where(WeChatChannelBinding.account_id == current.id)
+    stmt = stmt.order_by(WeChatChannelBinding.created_at.asc())
+    rows = list(db.scalars(stmt).all())
+
+    acc_names = {
+        a.id: a.display_name
+        for a in db.scalars(select(Account)).all()
+    }
+    return [serialize_binding(b, account_name=acc_names.get(b.account_id)) for b in rows]
+
+
+@router.post("/slots", status_code=status.HTTP_201_CREATED)
+async def create_wechat_slot(
+    req: WeChatSlotCreateRequest,
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Add a new personal WeChat (OpenClaw) QR slot or bind a WeCom member UserID to an account."""
+    ensure_default_owner_account(db)
+    ctype = req.channel_type.strip().upper()
+    if ctype not in ("OPENCLAW_WEIXIN", "WECOM"):
+        raise RunaAPIError(
+            status_code=422,
+            code="INVALID_CHANNEL_TYPE",
+            message="channel_type 仅支持 OPENCLAW_WEIXIN 或 WECOM。",
+        )
+
+    target_account = current
+    if req.account_id and req.account_id != current.id:
+        if current.role != "OWNER":
+            raise RunaAPIError(
+                status_code=403,
+                code="SLOT_BIND_FORBIDDEN",
+                message="仅主控账号可为其他成员添加微信通道绑定。",
+            )
+        found = db.get(Account, req.account_id)
+        if found is None:
+            raise RunaAPIError(
+                status_code=404,
+                code="ACCOUNT_NOT_FOUND",
+                message=f"未找到目标账号 {req.account_id}",
+            )
+        target_account = found
+
+    slot_id = new_id("wcb")
+    ext_uid = (req.external_user_id or "").strip() or (
+        f"wx_slot_{slot_id[-8:]}" if ctype == "OPENCLAW_WEIXIN" else ""
+    )
+    if not ext_uid:
+        raise RunaAPIError(
+            status_code=422,
+            code="MISSING_EXTERNAL_USER_ID",
+            message="绑定企业微信成员时必须填写企业微信 UserID（如 ZhangSan）。",
+        )
+
+    dup = db.scalar(
+        select(WeChatChannelBinding).where(
+            WeChatChannelBinding.channel_type == ctype,
+            WeChatChannelBinding.external_user_id == ext_uid,
+        )
+    )
+    if dup is not None:
+        raise RunaAPIError(
+            status_code=409,
+            code="CHANNEL_BINDING_EXISTS",
+            message=f"该通道标识 ({ctype}:{ext_uid}) 已被绑定。",
+        )
+
+    ts = now_cst()
+    conv_id = (
+        f"conv_slot_{slot_id[-8:]}"
+        if req.isolated_conversation
+        else target_account.default_conversation_id
+    )
+    binding = WeChatChannelBinding(
+        id=slot_id,
+        account_id=target_account.id,
+        channel_type=ctype,
+        external_user_id=ext_uid,
+        slot_label=req.slot_label.strip()[:120],
+        bridge_url=(req.bridge_url or "").strip() or None,
+        pairing_status="CONNECTED" if ctype == "WECOM" else "DISCONNECTED",
+        bound_account=ext_uid if ctype == "WECOM" else None,
+        conversation_id=conv_id,
+        last_heartbeat_at=ts,
+        created_at=ts,
+        updated_at=ts,
+    )
+    db.add(binding)
+    db.commit()
+    return serialize_binding(binding, account_name=target_account.display_name)
+
+
+@router.post("/slots/{slot_id}/pairing")
+async def pair_wechat_slot(
+    slot_id: str,
+    req: PairingActionRequest,
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Generate QR, confirm pairing, or disconnect for a specific multi-account OpenClaw WeChat slot."""
+    slot = db.get(WeChatChannelBinding, slot_id)
+    if slot is None:
+        raise RunaAPIError(
+            status_code=404,
+            code="WECHAT_SLOT_NOT_FOUND",
+            message=f"未找到微信通道槽位 {slot_id}",
+        )
+    if current.role != "OWNER" and slot.account_id != current.id:
+        raise RunaAPIError(
+            status_code=403,
+            code="WECHAT_SLOT_FORBIDDEN",
+            message="无权操作其他账号的微信通道槽位。",
+        )
+
+    act = req.action.strip().upper()
+    if act not in ("GENERATE_QR", "CONFIRM_PAIRING", "DISCONNECT"):
+        raise RunaAPIError(
+            status_code=422,
+            code="INVALID_PAIRING_ACTION",
+            message=f"不支持的配对操作: {req.action}",
+        )
+
+    bridge_url = (slot.bridge_url or settings.openclaw_bridge_url or "").strip().rstrip("/")
+    ts = now_cst()
+    if bridge_url:
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                r = await client.post(
+                    f"{bridge_url}/action",
+                    json={
+                        "action": act,
+                        "account_alias": req.account_alias or slot.slot_label,
+                        "slot_id": slot.id,
+                        "account_id": slot.account_id,
+                    },
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        slot.pairing_status = str(data.get("pairing_status") or slot.pairing_status)
+                        if data.get("bound_account") is not None:
+                            slot.bound_account = data.get("bound_account")
+                        if data.get("qr_session_id") is not None:
+                            slot.qr_session_id = data.get("qr_session_id")
+                        if data.get("qr_code_url") is not None:
+                            slot.qr_code_url = data.get("qr_code_url")
+                        if data.get("qr_image_data_url") is not None:
+                            slot.qr_image_data_url = data.get("qr_image_data_url")
+                        slot.last_heartbeat_at = ts
+                        slot.updated_at = ts
+                        db.commit()
+                        acc = db.get(Account, slot.account_id)
+                        return serialize_binding(slot, account_name=acc.display_name if acc else None)
+        except Exception as exc:
+            logger.debug("Slot %s bridge call skipped (%s); using local QR state", slot_id, exc)
+
+    if act == "GENERATE_QR":
+        qr_id = new_id("qrs")
+        slot.pairing_status = "AWAITING_SCAN"
+        slot.qr_session_id = qr_id
+        slot.qr_code_url = f"openclaw://weixin-qr/{slot.id}/{qr_id}"
+        slot.qr_image_data_url = None
+        await redis_store.hset_heartbeat(
+            f"pairing_{slot.id}_{qr_id}",
+            {"status": "AWAITING_SCAN", "slot_id": slot.id, "account_id": slot.account_id},
+            ttl_seconds=300,
+        )
+    elif act == "CONFIRM_PAIRING":
+        alias = (req.account_alias or slot.slot_label).strip()
+        slot.pairing_status = "CONNECTED"
+        slot.bound_account = f"{alias} ({slot.slot_label})"
+        slot.qr_session_id = None
+        slot.qr_code_url = None
+        slot.qr_image_data_url = None
+    elif act == "DISCONNECT":
+        slot.pairing_status = "DISCONNECTED"
+        slot.bound_account = None
+        slot.qr_session_id = None
+        slot.qr_code_url = None
+        slot.qr_image_data_url = None
+
+    slot.last_heartbeat_at = ts
+    slot.updated_at = ts
+    db.commit()
+    acc = db.get(Account, slot.account_id)
+    return serialize_binding(slot, account_name=acc.display_name if acc else None)
+
+
+@router.delete("/slots/{slot_id}")
+async def delete_wechat_slot(
+    slot_id: str,
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Delete a WeChat / WeCom channel binding slot."""
+    if slot_id == "wcb_owner_primary":
+        raise RunaAPIError(
+            status_code=400,
+            code="CANNOT_DELETE_PRIMARY_SLOT",
+            message="默认主控微信槽位不可删除（可点击断开连接）。",
+        )
+    slot = db.get(WeChatChannelBinding, slot_id)
+    if slot is None:
+        raise RunaAPIError(
+            status_code=404,
+            code="WECHAT_SLOT_NOT_FOUND",
+            message=f"未找到微信通道槽位 {slot_id}",
+        )
+    if current.role != "OWNER" and slot.account_id != current.id:
+        raise RunaAPIError(
+            status_code=403,
+            code="WECHAT_SLOT_FORBIDDEN",
+            message="无权删除其他账号的微信通道槽位。",
+        )
+    db.delete(slot)
+    db.commit()
+    return {"deleted": True, "slot_id": slot_id}
+
+
+# ---------------------------------------------------------------------------
 # Context Memory Management Endpoints (/api/v1/wechat/memory)
 # ---------------------------------------------------------------------------
 
 
 @router.get("/memory")
 async def get_wechat_memory(
-    conversation_id: str = Query(default="conv_wechat_primary"),
+    conversation_id: str | None = Query(default=None),
     sender_id: str | None = Query(default=None),
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Return active short-term context turn count and saved long-term preferences."""
+    """Return active short-term context turn count and saved long-term preferences for the active account."""
+    conv_id = _resolve_account_conversation(db, current, conversation_id)
+    eff_user = _resolve_account_sender(current, sender_id)
     return get_memory_snapshot(
         db,
-        conversation_id=conversation_id,
-        sender_id=sender_id,
+        conversation_id=conv_id,
+        sender_id=eff_user,
     )
 
 
 @router.post("/memory", status_code=status.HTTP_201_CREATED)
 async def save_wechat_memory(
     req: MemorySaveRequest,
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Persist a long-term user preference or fact memory."""
+    """Persist a long-term user preference or fact memory for the active account."""
+    conv_id = _resolve_account_conversation(db, current, req.conversation_id)
+    eff_user = _resolve_account_sender(current, req.sender_id)
     row = upsert_user_memory(
         db,
-        sender_id=req.sender_id,
-        conversation_id=req.conversation_id,
+        sender_id=eff_user,
+        conversation_id=conv_id,
         content=req.content,
         memory_key=req.memory_key,
         category=req.category if req.category in ("PREFERENCE", "FACT") else "PREFERENCE",
@@ -1043,16 +1438,19 @@ async def save_wechat_memory(
 
 @router.delete("/memory")
 async def clear_wechat_memory(
-    conversation_id: str = Query(default="conv_wechat_primary"),
+    conversation_id: str | None = Query(default=None),
     sender_id: str | None = Query(default=None),
     include_preferences: bool = Query(default=False),
+    current: Account = Depends(get_current_account),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Reset short-term conversation context (non-destructive) and optionally clear preferences."""
+    conv_id = _resolve_account_conversation(db, current, conversation_id)
+    eff_user = _resolve_account_sender(current, sender_id)
     return reset_conversation_memory(
         db,
-        conversation_id=conversation_id,
-        sender_id=sender_id,
+        conversation_id=conv_id,
+        sender_id=eff_user,
         include_preferences=include_preferences,
     )
 

@@ -80,6 +80,16 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MEMORY_MAX_HISTORY_MESSAGES", "LLM_CONTEXT_WINDOW_MESSAGES"),
     )
 
+    # Multi-Account Auth & Session Signing
+    auth_secret_key: str = Field(
+        default="runa_multi_account_hmac_secret_2026",
+        alias="RUNA_AUTH_SECRET_KEY",
+    )
+    default_owner_password: str = Field(
+        default="runa123456",
+        alias="RUNA_DEFAULT_OWNER_PASSWORD",
+    )
+
     # Sentinel Security, Static Hosting & WeChat / OpenClaw Gateway
     default_budget_limit_cny: Decimal = Field(
         default=Decimal("4000.00"), alias="DEFAULT_BUDGET_LIMIT_CNY"

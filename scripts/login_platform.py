@@ -28,14 +28,15 @@ from app.executors.browser_pool import (  # noqa: E402
 )
 
 
-async def login_one(platform: str) -> None:
+async def login_one(platform: str, account_id: str | None = None) -> None:
     from playwright.async_api import async_playwright
 
-    profile_dir = get_profile_dir(platform)
+    profile_dir = get_profile_dir(platform, account_id=account_id)
     profile_dir.mkdir(parents=True, exist_ok=True)
     url = PLATFORM_LOGIN_URLS[platform]
 
-    print(f"\n=== [{platform.upper()}] 正在打开隔离浏览器登录窗口 ===")
+    acc_label = f" (账号: {account_id})" if account_id else " (默认主控账号)"
+    print(f"\n=== [{platform.upper()}]{acc_label} 正在打开隔离浏览器登录窗口 ===")
     print(f"Profile 持久化目录: {profile_dir}")
     print(f"目标登录地址: {url}")
     print("请在弹出的浏览器窗口中自行扫码或验证码登录；登录完成后回到终端按 Enter 保存并关闭窗口。\n")
@@ -63,7 +64,7 @@ async def login_one(platform: str) -> None:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Runa 隔离浏览器登录助手（12306 / 携程 / 飞猪 / 美团 / 亚朵官方）"
+        description="Runa 隔离浏览器登录助手（12306 / 携程 / 飞猪 / 美团 / 亚朵官方，支持多账号隔离）"
     )
     parser.add_argument(
         "--platform",
@@ -71,11 +72,16 @@ async def main() -> None:
         choices=[*SUPPORTED_PLATFORMS, "all"],
         help="要登录的平台名称，或传入 all 依次登录全部 5 个平台",
     )
+    parser.add_argument(
+        "--account",
+        default=None,
+        help="可选：指定 Runa 账号 ID（如 acc_xxxx），留空则为默认主控账号初始化隔离登录态",
+    )
     args = parser.parse_args()
 
     targets = list(SUPPORTED_PLATFORMS) if args.platform == "all" else [args.platform]
     for plat in targets:
-        await login_one(plat)
+        await login_one(plat, account_id=args.account)
 
 
 if __name__ == "__main__":

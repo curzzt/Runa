@@ -921,5 +921,249 @@ async def test_travel_followup_inherits_safely_and_new_trip_stays_zero_hallucina
     assert "followup_from_task_id" not in plan3["constraints"]
 
 
+async def test_multi_account_auth_and_strict_workspace_isolation(
+    live_client: AsyncClient,
+) -> None:
+    """Accounts have independent tokens, chat timelines, memories, tasks, and Playwright profile paths."""
+    from app.core.accounts import DEFAULT_OWNER_ACCOUNT_ID
+    from app.executors.browser_pool import get_profile_dir
+
+    # 1. Default unauthenticated call falls back to Owner for backward compatibility
+    r_me_default = await live_client.get("/api/v1/accounts/me")
+    assert r_me_default.status_code == 200
+    assert r_me_default.json()["account"]["id"] == DEFAULT_OWNER_ACCOUNT_ID
+    assert r_me_default.json()["account"]["role"] == "OWNER"
+
+    # 2. Register a second account (alice) with optional WeCom binding
+    r_reg = await live_client.post(
+        "/api/v1/accounts/register",
+        json={
+            "username": "alice_travel",
+            "password": "alice_secret_99",
+            "display_name": "Alice",
+            "wecom_user_id": "WeComAlice",
+        },
+    )
+    assert r_reg.status_code == 201, r_reg.text
+    reg_body = r_reg.json()
+    alice_token = reg_body["access_token"]
+    alice_id = reg_body["account"]["id"]
+    assert reg_body["account"]["role"] == "MEMBER"
+    assert reg_body["account"]["username"] == "alice_travel"
+
+    # 3. Password login verification (wrong password rejected, right password succeeds)
+    r_bad_login = await live_client.post(
+        "/api/v1/accounts/login",
+        json={"username": "alice_travel", "password": "wrong_password"},
+    )
+    assert r_bad_login.status_code == 401
+
+    r_ok_login = await live_client.post(
+        "/api/v1/accounts/login",
+        json={"username": "alice_travel", "password": "alice_secret_99"},
+    )
+    assert r_ok_login.status_code == 200
+    alice_headers = {"Authorization": f"Bearer {r_ok_login.json()['access_token']}"}
+
+    # 4. Login as owner
+    r_owner_login = await live_client.post(
+        "/api/v1/accounts/login",
+        json={"username": "owner", "password": settings.default_owner_password},
+    )
+    assert r_owner_login.status_code == 200
+    owner_headers = {"Authorization": f"Bearer {r_owner_login.json()['access_token']}"}
+
+    # 5. Strict isolation of long-term memory, chat messages, and tasks
+    r_mem_owner = await live_client.post(
+        "/api/v1/wechat/messages",
+        headers=owner_headers,
+        json={"content": "记住 我常住北京，偏好希尔顿"},
+    )
+    assert r_mem_owner.status_code == 201
+
+    r_mem_alice = await live_client.post(
+        "/api/v1/wechat/messages",
+        headers=alice_headers,
+        json={"content": "记住 我常住深圳，偏好亚朵靠窗"},
+    )
+    assert r_mem_alice.status_code == 201
+
+    owner_mem = (await live_client.get("/api/v1/wechat/memory", headers=owner_headers)).json()
+    alice_mem = (await live_client.get("/api/v1/wechat/memory", headers=alice_headers)).json()
+    owner_pref_text = " ".join(p["content"] for p in owner_mem["preferences"])
+    alice_pref_text = " ".join(p["content"] for p in alice_mem["preferences"])
+    assert "北京" in owner_pref_text and "深圳" not in owner_pref_text
+    assert "深圳" in alice_pref_text and "北京" not in alice_pref_text
+
+    owner_msgs = (await live_client.get("/api/v1/wechat/messages", headers=owner_headers)).json()
+    alice_msgs = (await live_client.get("/api/v1/wechat/messages", headers=alice_headers)).json()
+    assert all("深圳" not in m["content"] for m in owner_msgs)
+    assert all("北京" not in m["content"] for m in alice_msgs)
+    assert any("深圳" in m["content"] for m in alice_msgs)
+
+    # Create a task under Alice and verify Owner's own task list doesn't mix it in (unless scope=all)
+    with patch(
+        "app.executors.live_connectors.collect_live_multi_platform_quotes",
+        new=AsyncMock(return_value=([], ["携程（未登录会话）"], None)),
+    ):
+        r_task_alice = await live_client.post(
+            "/api/v1/tasks",
+            headers=alice_headers,
+            json={"raw_input": "下周深圳去厦门高铁两晚住宿"},
+        )
+        assert r_task_alice.status_code == 201, r_task_alice.text
+        alice_task_id = r_task_alice.json()["id"]
+
+    alice_tasks = (await live_client.get("/api/v1/tasks", headers=alice_headers)).json()
+    owner_own_tasks = (await live_client.get("/api/v1/tasks", headers=owner_headers)).json()
+    owner_all_tasks = (
+        await live_client.get("/api/v1/tasks", headers=owner_headers, params={"scope": "all"})
+    ).json()
+    assert any(t["id"] == alice_task_id for t in alice_tasks)
+    assert all(t["id"] != alice_task_id for t in owner_own_tasks)
+    assert any(t["id"] == alice_task_id for t in owner_all_tasks)
+
+    # 6. Role enforcement: Owner can switch to Alice, Alice cannot switch to Owner
+    r_sw_ok = await live_client.post(
+        f"/api/v1/accounts/{alice_id}/switch-token",
+        headers=owner_headers,
+    )
+    assert r_sw_ok.status_code == 200
+    assert r_sw_ok.json()["account"]["id"] == alice_id
+
+    r_sw_forbid = await live_client.post(
+        f"/api/v1/accounts/{DEFAULT_OWNER_ACCOUNT_ID}/switch-token",
+        headers=alice_headers,
+    )
+    assert r_sw_forbid.status_code == 403
+
+    # 7. Per-account Playwright browser profile isolation
+    owner_ctrip = get_profile_dir("ctrip", account_id=DEFAULT_OWNER_ACCOUNT_ID)
+    alice_ctrip = get_profile_dir("ctrip", account_id=alice_id)
+    assert owner_ctrip != alice_ctrip
+    assert f"accounts/{alice_id}/ctrip" in str(alice_ctrip).replace("\\", "/")
+    assert alice_token
+
+
+async def test_multi_openclaw_slots_and_wecom_member_auto_isolation(
+    live_client: AsyncClient,
+) -> None:
+    """Multiple OpenClaw personal WeChat slots and multiple WeCom members route to isolated workspaces."""
+    # 1. Owner adds a second personal WeChat slot
+    r_create = await live_client.post(
+        "/api/v1/wechat/slots",
+        json={
+            "channel_type": "OPENCLAW_WEIXIN",
+            "slot_label": "工作微信号",
+            "external_user_id": "wxid_work_slot_02",
+            "isolated_conversation": True,
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+    work_slot = r_create.json()
+    work_slot_id = work_slot["id"]
+    assert work_slot["conversation_id"] != "conv_wechat_primary"
+
+    # 2. Generate QR & confirm pairing on the second personal WeChat slot
+    r_qr = await live_client.post(
+        f"/api/v1/wechat/slots/{work_slot_id}/pairing",
+        json={"action": "GENERATE_QR"},
+    )
+    assert r_qr.status_code == 200
+    assert r_qr.json()["pairing_status"] == "AWAITING_SCAN"
+    assert r_qr.json()["qr_code_url"]
+
+    r_confirm = await live_client.post(
+        f"/api/v1/wechat/slots/{work_slot_id}/pairing",
+        json={"action": "CONFIRM_PAIRING", "account_alias": "工作微信"},
+    )
+    assert r_confirm.status_code == 200
+    assert r_confirm.json()["pairing_status"] == "CONNECTED"
+
+    # 3. Send OpenClaw webhook messages:
+    # (a) Explicitly bound slot passes even when wechat_allowed_users is restricted
+    headers: dict[str, str] = {}
+    if settings.openclaw_webhook_token:
+        headers["X-OpenClaw-Token"] = settings.openclaw_webhook_token
+
+    prev_allowed = runtime_config.wechat_allowed_users
+    try:
+        runtime_config.wechat_allowed_users = "wxid_runa_owner_01"
+        r_oc1 = await live_client.post(
+            "/api/v1/wechat/openclaw/webhook",
+            headers=headers,
+            json={
+                "external_msg_id": "oc_multi_1",
+                "from_wxid": "wxid_work_slot_02",
+                "slot_id": work_slot_id,
+                "text": "记住 这是工作号的专属偏好",
+            },
+        )
+        assert r_oc1.status_code == 200, r_oc1.text
+
+        # (b) Unbound stranger is still blocked by Sentinel when allowlist is restricted
+        r_stranger = await live_client.post(
+            "/api/v1/wechat/openclaw/webhook",
+            headers=headers,
+            json={
+                "external_msg_id": "oc_multi_stranger",
+                "from_wxid": "wxid_unbound_stranger_99",
+                "text": "你好",
+            },
+        )
+        assert r_stranger.status_code == 403
+
+        # (c) In open multi-user mode (empty allowlist), a brand-new wxid auto-provisions an isolated slot
+        runtime_config.wechat_allowed_users = ""
+        r_oc2 = await live_client.post(
+            "/api/v1/wechat/openclaw/webhook",
+            headers=headers,
+            json={
+                "external_msg_id": "oc_multi_2",
+                "from_wxid": "wxid_family_brand_new_03",
+                "text": "记住 这是家人号的专属偏好",
+            },
+        )
+        assert r_oc2.status_code == 200, r_oc2.text
+    finally:
+        runtime_config.wechat_allowed_users = prev_allowed
+
+    # Brand new wxid_family_brand_new_03 should have auto-provisioned an isolated slot & account
+    all_slots = (
+        await live_client.get("/api/v1/wechat/slots", params={"all_accounts": "true"})
+    ).json()
+    family_slots = [s for s in all_slots if s["external_user_id"] == "wxid_family_brand_new_03"]
+    assert len(family_slots) == 1
+    assert family_slots[0]["conversation_id"] != work_slot["conversation_id"]
+    assert family_slots[0]["conversation_id"] != "conv_wechat_primary"
+
+    # 4. WeCom multi-member auto-isolation via resolve_or_provision_channel_account
+    from app.core.accounts import resolve_or_provision_channel_account
+    from app.database import db_manager
+
+    with db_manager.SessionLocal() as db:
+        acc_a, bind_a = resolve_or_provision_channel_account(
+            db,
+            channel_type="WECOM",
+            external_user_id="WeComMemberA",
+        )
+        acc_b, bind_b = resolve_or_provision_channel_account(
+            db,
+            channel_type="WECOM",
+            external_user_id="WeComMemberB",
+        )
+        assert acc_a.id != acc_b.id
+        assert bind_a.conversation_id != bind_b.conversation_id
+
+    # 5. Primary slot cannot be deleted, extra slot can be deleted cleanly
+    r_del_primary = await live_client.delete("/api/v1/wechat/slots/wcb_owner_primary")
+    assert r_del_primary.status_code == 400
+
+    r_del_work = await live_client.delete(f"/api/v1/wechat/slots/{work_slot_id}")
+    assert r_del_work.status_code == 200
+    assert r_del_work.json()["deleted"] is True
+
+
+
 
 
