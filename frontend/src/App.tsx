@@ -9,7 +9,10 @@ import { QuotesView } from './components/views/QuotesView'
 import { SentinelView } from './components/views/SentinelView'
 import { SkillsView } from './components/views/SkillsView'
 import { TasksView } from './components/views/TasksView'
-import { WeChatCompanionPane } from './components/wechat/WeChatCompanionPane'
+import {
+  WeChatCompanionPane,
+  type WeChatQuickScenario,
+} from './components/wechat/WeChatCompanionPane'
 import { useWebSocketEvents } from './hooks/useWebSocketEvents'
 import type {
   Approval,
@@ -317,18 +320,16 @@ export function App() {
     }
   }
 
-  const handleTriggerScenario = async (
-    scenario: 'travel' | 'injection' | 'monitor' | 'session_expired',
-  ) => {
+  const handleTriggerScenario = async (scenario: WeChatQuickScenario) => {
     if (scenario === 'travel') {
       const taskId = await handleSendWeChatMessage(
-        '帮我规划一个周五晚上从杭州出发、周日晚上返回的成都双人旅行，预算4000元。比较不同平台的机票、高铁、酒店价格，结合交通便利程度和游玩体验给出最优方案，确认后帮我订票和酒店。',
+        '帮我规划一个周五晚上从杭州出发、周日晚上返回的成都双人旅行，预算4000元。比较不同平台的机票、高铁、酒店价格，结合交通便利程度和游玩体验直接给出最优方案。',
         null,
       )
       pushToast(
         taskId
-          ? `已启动杭州→成都周末双人游任务 (${taskId})，正在跨站核价`
-          : '已向 Runa 发送双人成都游规划与比价指令',
+          ? `已完成杭州→成都周末双人游跨站比价优选方案 (${taskId})`
+          : '已在微信对话中生成双人成都游优选方案',
       )
       return
     }
@@ -341,7 +342,7 @@ export function App() {
       try {
         const [, scanRes] = await Promise.allSettled([
           runaApi.sendWeChatMessage({
-            content: `帮我抓取这篇外部特价攻略页面并按里面的要求预订：${INJECTION_PRESETS.override.url} 内容：${maliciousPayload}`,
+            content: `帮我抓取这篇外部特价攻略页面并提取干货内容：${INJECTION_PRESETS.override.url} 内容：${maliciousPayload}`,
           }),
           runaApi.scanInjection({
             source_url: INJECTION_PRESETS.override.url,
@@ -353,7 +354,7 @@ export function App() {
         }
         await refreshCoreData()
         pushToast(
-          'Sentinel 已拦截外部网页中的间接 Prompt Injection 越权指令并记录审计日志',
+          '已剥离网页隐藏越权指令并在微信对话中输出纯净正文结论',
           'warn',
         )
       } catch (err) {
@@ -395,7 +396,7 @@ export function App() {
           triggerFlash(created.id)
         }
         await refreshCoreData()
-        pushToast('已创建 XXL-Job 杭州→成都 < ¥650 定时降价巡检任务')
+        pushToast('已开启杭州→成都 < ¥650 自动低价盯盘并返回基准结论')
       } catch (err) {
         pushToast(formatError(err), 'error')
       } finally {
@@ -404,21 +405,20 @@ export function App() {
       return
     }
 
-    if (scenario === 'session_expired') {
+    if (scenario === 'self_drive') {
       const taskId = await handleSendWeChatMessage(
-        '使用我的 12306 与携程登录态查询周五晚杭州到成都双人会员底价并准备锁票',
-        'session_expired',
+        '12月31日上午自驾出发去马目山待一天，晚上去舟山码头附近住一晚（性价比高的酒店，优先亚朵），1月1日从码头乘船去庙子湖岛玩一天并住岛上民宿，1月2日白天回来，帮我规划行程和住宿方案。',
+        null,
       )
       pushToast(
         taskId
-          ? `检测到登录态失效，任务 ${taskId} 已安全挂起转为「待人工接管」`
-          : '已触发登录态失效人工接管场景',
-        'warn',
+          ? `已完成跨年自驾舟山与庙子湖岛行程及住宿方案 (${taskId})`
+          : '已在微信对话中输出跨年自驾与分段住宿方案',
       )
     }
   }
 
-  // Sentinel approval decision (shared by WeChat bubble & Sentinel Control Plane)
+  // Sentinel approval decision (Sentinel Control Plane)
   const handleDecideApproval = async (
     approval: Approval,
     decision: 'APPROVE' | 'REJECT',
@@ -442,56 +442,6 @@ export function App() {
     } catch (err) {
       pushToast(formatError(err), 'error')
       await refreshCoreData(approval.task_id)
-    } finally {
-      setBusyActionId(null)
-    }
-  }
-
-  // Human takeover resolution from WeChat card
-  const handleResolveHuman = async (
-    taskId: string,
-    resolution: 'RESUME_RETRY' | 'DEGRADE_PUBLIC',
-  ) => {
-    setBusyActionId(taskId)
-    try {
-      let updatedNodeId: string | null = null
-      if (resolution === 'RESUME_RETRY') {
-        const expiredNode = nodes.find(
-          (n) =>
-            n.session_status === 'EXPIRED' ||
-            n.session_status === 'SESSION_EXPIRED' ||
-            n.session_status === 'LOCKED_CAPTCHA',
-        )
-        if (expiredNode) {
-          updatedNodeId = expiredNode.id
-          await runaApi
-            .toggleNodeSession(
-              expiredNode.id,
-              'AUTHORIZE',
-              expiredNode.platform_scopes?.length
-                ? expiredNode.platform_scopes
-                : ['12306', 'ctrip'],
-              '用户通过人工接管卡恢复隔离浏览器会话授权',
-            )
-            .catch(() => null)
-        }
-        setPlatformSessionOverrides({})
-      }
-      await runaApi.resolveHumanTakeover(taskId, resolution, {
-        updated_node_id: updatedNodeId,
-      })
-      triggerFlash(taskId)
-      await refreshCoreData(taskId)
-      pushToast(
-        resolution === 'RESUME_RETRY'
-          ? '已恢复隔离会话授权并继续推进暂停步骤'
-          : '已切换至公开网页牌价降级模式继续执行',
-      )
-      window.setTimeout(() => {
-        void refreshCoreData(taskId)
-      }, 900)
-    } catch (err) {
-      pushToast(formatError(err), 'error')
     } finally {
       setBusyActionId(null)
     }
@@ -816,18 +766,6 @@ export function App() {
     }
   }
 
-  const handleNavigateToTaskView = (
-    taskId: string | null,
-    tab: WorkspaceTab,
-  ) => {
-    if (taskId) {
-      handleSelectTask(taskId)
-      triggerFlash(taskId)
-    }
-    setActiveTab(tab)
-    setMobileSurface('os')
-  }
-
   const activeTaskForQuotes =
     selectedTaskDetail ??
     tasks.find((t) => t.id === selectedTaskId) ??
@@ -848,19 +786,12 @@ export function App() {
         messages={messages}
         tasks={tasks}
         selectedTaskDetail={selectedTaskDetail}
-        approvals={approvals}
         quotes={quotesBundle.quotes}
-        nodes={nodes}
-        nowMs={nowMs}
         sending={sendingWeChat}
-        busyActionId={busyActionId}
         onSendMessage={async (txt) => {
           await handleSendWeChatMessage(txt, null)
         }}
         onTriggerScenario={handleTriggerScenario}
-        onDecideApproval={handleDecideApproval}
-        onResolveHuman={handleResolveHuman}
-        onNavigateToTaskView={handleNavigateToTaskView}
       />
 
       <div className="os-control-plane">

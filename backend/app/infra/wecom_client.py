@@ -549,16 +549,11 @@ class WeComClient:
             return {"sent": False, "reason": "no_target_user"}
 
         from app.infra.card_renderer import render_card_png
-        from app.infra.wechat_formatter import (
-            build_wecom_textcard_spec,
-            format_compact_wechat_card,
-        )
+        from app.infra.wechat_formatter import format_compact_wechat_card
 
         is_rich_card = msg_type in (
             "QUOTE_CARD",
-            "APPROVAL_CARD",
             "ORDER_RECEIPT_CARD",
-            "HUMAN_TAKEOVER_CARD",
             "ALERT_CARD",
         )
 
@@ -573,22 +568,6 @@ class WeComClient:
                         img_res = await self.send_image(media_id, to_user=target)
                         image_sent = bool(img_res.get("sent"))
 
-                tc = build_wecom_textcard_spec(
-                    msg_type=msg_type,
-                    fallback_content=content,
-                    card_payload=payload,
-                    task_id=payload.get("task_id"),
-                )
-                if tc is not None:
-                    tc_res = await self.send_textcard(
-                        title=tc["title"],
-                        description=tc["description"],
-                        url=tc["url"],
-                        btn_txt=tc["btntxt"],
-                        to_user=target,
-                    )
-                    return {**tc_res, "image_sent": image_sent, "format": "image+textcard" if image_sent else "textcard"}
-
             compact_text = format_compact_wechat_card(
                 msg_type=msg_type,
                 fallback_content=content,
@@ -596,7 +575,11 @@ class WeComClient:
                 task_id=payload.get("task_id"),
             )
             txt_res = await self.send_text(compact_text, to_user=target)
-            return {**txt_res, "image_sent": image_sent, "format": "image+compact_text" if image_sent else "compact_text"}
+            return {
+                **txt_res,
+                "image_sent": image_sent,
+                "format": "image+direct_conclusion" if image_sent else "direct_conclusion",
+            }
         except Exception as exc:
             logger.warning("WeCom outbound push failed: %s", exc)
             return {"sent": False, "error": str(exc)}

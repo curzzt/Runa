@@ -36,6 +36,19 @@ export interface WeComStatus {
 }
 
 
+export interface HotelRecommendationSegment {
+  check_in_date?: string
+  nights?: number
+  location?: string
+  hotel_type?: string
+  preference?: string
+  suggested_property_name?: string
+  backup_property_name?: string
+  room_type?: string | null
+  reference_price_range?: string
+  selection_reason?: string
+}
+
 export interface TaskConstraints {
   origin?: string | null
   destination?: string | null
@@ -47,7 +60,9 @@ export interface TaskConstraints {
   passenger_count?: number | null
   budget_limit_cny?: number | string | null
   itinerary_plan?: string | null
-  hotel_requests?: Array<Record<string, unknown>>
+  ai_insight?: string | null
+  hotel_requests?: HotelRecommendationSegment[]
+  hotel_recommendations?: HotelRecommendationSegment[]
   preferences?: string[]
   [key: string]: unknown
 }
@@ -194,6 +209,12 @@ export interface TaskSummary {
   plan_json?: Record<string, unknown>
   result_summary_json?: {
     recommended_bundle?: string
+    final_conclusion?: string | null
+    itinerary_plan?: string | null
+    hotel_recommendations?: HotelRecommendationSegment[]
+    ai_insight?: string | null
+    weather_summary?: string | null
+    member_savings_cny?: number | string | null
     uncovered_sources?: string[]
     remediation_actions?: string[]
     [key: string]: unknown

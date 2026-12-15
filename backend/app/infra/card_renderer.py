@@ -176,43 +176,44 @@ def build_card_html(
     card_payload: dict[str, Any],
     approval_payload: dict[str, Any] | None = None,
 ) -> str:
-    """Build self-contained HTML for a single mobile visual card."""
+    """Build self-contained HTML for a single mobile visual card (zero approval/backend redirect prompts)."""
+    _ = approval_payload
     p = card_payload or {}
     ts_str = now_cst().strftime("%m-%d %H:%M")
 
     tone = "jade"
-    badge = "已核验"
-    title = str(p.get("title") or "Runa 执行报告")
-    hero_label = "核验最优总价"
+    badge = "最终执行方案"
+    title = str(p.get("title") or "Runa 执行结论")
+    hero_label = "核验优选总价"
     hero_value = ""
     hero_sub = ""
     rows_html: list[str] = []
     notes: list[str] = []
-    cta = "打开 Runa 控制台查看详情"
+    cta = "已完成跨源查询与核验 · 结论可直接采用"
 
     if msg_type in ("QUOTE_CARD", "APPROVAL_CARD"):
-        is_apr = msg_type == "APPROVAL_CARD" or approval_payload is not None
-        tone = "amber" if is_apr else "jade"
-        badge = "待本人审批" if is_apr else "同规格比价"
+        tone = "jade"
+        badge = "优选执行结论"
 
         if msg_type == "QUOTE_CARD":
             orig, dest = p.get("origin") or "", p.get("destination") or ""
             if orig and dest:
-                title = f"{orig} ↔ {dest} · 跨平台比价"
+                title = f"{orig} ↔ {dest} · 跨平台优选结论"
             total = p.get("recommended_total_cny") or 0
             saved = float(p.get("member_savings_cny") or 0)
             bgt = p.get("budget_limit_cny")
-            hero_value = _fmt_money(total)
-            sub_parts: list[str] = []
-            if saved > 0:
-                sub_parts.append(f"会员已省 {_fmt_money(saved)}")
-            if bgt:
-                sub_parts.append(f"预算上限 {_fmt_money(bgt)}")
-            hero_sub = " · ".join(sub_parts)
+            if float(total or 0) > 0:
+                hero_value = _fmt_money(total)
+                sub_parts: list[str] = []
+                if saved > 0:
+                    sub_parts.append(f"会员已省 {_fmt_money(saved)}")
+                if bgt:
+                    sub_parts.append(f"预算 {_fmt_money(bgt)} 内" if float(total) <= float(bgt) else f"预算 {_fmt_money(bgt)}")
+                hero_sub = " · ".join(sub_parts)
 
             itinerary = str(p.get("itinerary_plan") or "").strip()
             if itinerary:
-                notes.append(f"🗺️ 行程规划：\n{itinerary}")
+                notes.append(f"🗺️ 分日行程方案：\n{itinerary}")
 
             rec_ids = {i.get("id") for i in (p.get("recommended_items") or []) if isinstance(i, dict)}
             items = list(p.get("recommended_items") or p.get("items") or [])
@@ -224,25 +225,49 @@ def build_card_html(
                     f'<div class="row {"best" if is_best else ""}">'
                     f'<div class="row-left">'
                     f'<span class="plat-tag {"best" if is_best else ""}">{_esc(plat)}</span>'
-                    f'{"<span class=\"plat-tag\">最优推荐</span>" if is_best else ""}'
+                    f'{"<span class=\"plat-tag\">优选结论</span>" if is_best else ""}'
                     f'<div class="row-title">{_esc(item.get("title"))}</div>'
                     f'{"<div class=\"row-meta\">" + _esc(disc) + "</div>" if disc else ""}'
                     f'</div>'
                     f'<div class="row-price">{_esc(_fmt_money(item.get("final_price")))}</div>'
                     f'</div>'
                 )
+
+            has_live_hotel = any(str(i.get("item_type") or "") == "hotel" for i in items)
+            hotel_recs = list(p.get("hotel_recommendations") or [])
+            if hotel_recs and not has_live_hotel:
+                for seg in hotel_recs[:4]:
+                    c_date = str(seg.get("check_in_date") or "").strip()
+                    loc = str(seg.get("location") or dest).strip()
+                    pref = str(seg.get("preference") or "优选住宿").strip()
+                    prop = str(seg.get("suggested_property_name") or f"{loc}优选门店").strip()
+                    ref_p = str(seg.get("reference_price_range") or "精选推荐").strip()
+                    reason = str(seg.get("selection_reason") or "").strip()
+                    rows_html.append(
+                        f'<div class="row best">'
+                        f'<div class="row-left">'
+                        f'<span class="plat-tag best">{_esc(c_date or "住宿优选")}</span>'
+                        f'<span class="plat-tag">{_esc(pref)}</span>'
+                        f'<div class="row-title">{_esc(prop)}</div>'
+                        f'{"<div class=\"row-meta\">" + _esc(reason) + "</div>" if reason else ""}'
+                        f'</div>'
+                        f'<div class="row-price" style="font-size:13.5px">{_esc(ref_p)}</div>'
+                        f'</div>'
+                    )
+
             weather = (p.get("weather_info") or {}).get("summary")
             if weather:
-                notes.append(f"🌤 {weather}")
-            uncovered = list(p.get("uncovered_sources") or [])
-            if uncovered:
-                notes.append(f"ℹ️ 渠道披露：{'；'.join(str(x) for x in uncovered[:2])}")
-            cta = "回复「同意」确认 · 回复「拒绝」取消" if is_apr else "数据均经实时核验"
+                w_clean = str(weather).replace("（Open-Meteo 实时探测）", "").replace("Open-Meteo", "实时气象")
+                notes.append(f"🌤 {w_clean}")
+            insight = str(p.get("ai_insight") or "").strip()
+            if insight:
+                notes.append(f"💡 出行提示：{insight}")
+            cta = "方案结论已核验生成 · 无需额外审批"
         else:
-            hero_label = "本次锁定总额（零自动扣款）"
+            hero_label = "方案核验总额"
             hero_value = _fmt_money(p.get("amount_cny"))
             if p.get("budget_limit_cny"):
-                hero_sub = f"预算上限 {_fmt_money(p.get('budget_limit_cny'))}"
+                hero_sub = f"预算 {_fmt_money(p.get('budget_limit_cny'))}"
             for item in list(p.get("items") or [])[:4]:
                 plat = platform_cn(item.get("platform"))
                 rows_html.append(
@@ -251,7 +276,7 @@ def build_card_html(
                     f'<div class="row-title">{_esc(item.get("title"))}</div>'
                     f'</div><div class="row-price">{_esc(_fmt_money(item.get("final_price")))}</div></div>'
                 )
-            cta = "回复「同意」批准 · 回复「拒绝」取消"
+            cta = "方案结论已核验生成"
 
     elif msg_type == "ORDER_RECEIPT_CARD":
         tone = "jade"

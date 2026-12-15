@@ -1,30 +1,24 @@
 import {
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   PanelLeftClose,
   PanelLeftOpen,
   Send,
   ShieldAlert,
-  ShieldCheck,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  Approval,
   ChatMessage,
-  DeviceNode,
   ExternalOrder,
   GatewayMode,
+  HotelRecommendationSegment,
   PriceQuote,
   TaskDetail,
   TaskSummary,
   WeChatPairingStatus,
-  WorkspaceTab,
 } from '../../types/runa'
 import {
-  computeCountdown,
   formatCny,
-  formatRelativeAge,
   formatShortClock,
   platformDisplayName,
   shortHash,
@@ -32,6 +26,12 @@ import {
 } from '../../utils/format'
 import { purifyDisplayText, translateEnum } from '../../utils/i18n'
 import { StatusBadge } from '../common/StatusBadge'
+
+export type WeChatQuickScenario =
+  | 'travel'
+  | 'injection'
+  | 'monitor'
+  | 'self_drive'
 
 interface WeChatCompanionPaneProps {
   collapsed: boolean
@@ -42,26 +42,10 @@ interface WeChatCompanionPaneProps {
   messages: ChatMessage[]
   tasks: TaskSummary[]
   selectedTaskDetail: TaskDetail | null
-  approvals: Approval[]
   quotes: PriceQuote[]
-  nodes: DeviceNode[]
-  nowMs: number
   sending: boolean
-  busyActionId: string | null
   onSendMessage: (text: string) => Promise<void>
-  onTriggerScenario: (
-    scenario: 'travel' | 'injection' | 'monitor' | 'session_expired',
-  ) => Promise<void>
-  onDecideApproval: (
-    approval: Approval,
-    decision: 'APPROVE' | 'REJECT',
-    channel: 'WECHAT' | 'WEB_CONSOLE',
-  ) => Promise<void>
-  onResolveHuman: (
-    taskId: string,
-    resolution: 'RESUME_RETRY' | 'DEGRADE_PUBLIC',
-  ) => Promise<void>
-  onNavigateToTaskView: (taskId: string | null, tab: WorkspaceTab) => void
+  onTriggerScenario: (scenario: WeChatQuickScenario) => Promise<void>
 }
 
 export function WeChatCompanionPane({
@@ -73,17 +57,10 @@ export function WeChatCompanionPane({
   messages,
   tasks,
   selectedTaskDetail,
-  approvals,
   quotes,
-  nodes,
-  nowMs,
   sending,
-  busyActionId,
   onSendMessage,
   onTriggerScenario,
-  onDecideApproval,
-  onResolveHuman,
-  onNavigateToTaskView,
 }: WeChatCompanionPaneProps) {
   const [draft, setDraft] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -99,31 +76,11 @@ export function WeChatCompanionPane({
     return map
   }, [tasks, selectedTaskDetail])
 
-  const approvalsMap = useMemo(() => {
-    const map = new Map<string, Approval>()
-    for (const a of approvals) {
-      map.set(a.id, a)
-    }
-    if (selectedTaskDetail?.approvals) {
-      for (const a of selectedTaskDetail.approvals) {
-        map.set(a.id, a)
-      }
-    }
-    return map
-  }, [approvals, selectedTaskDetail])
-
-  const pendingCount = useMemo(
-    () =>
-      Array.from(approvalsMap.values()).filter((a) => a.status === 'PENDING')
-        .length,
-    [approvalsMap],
-  )
-
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
-  }, [messages.length, approvalsMap.size, selectedTaskDetail?.status])
+  }, [messages.length, sending, selectedTaskDetail?.status])
 
   const gatewayPillInfo = useMemo(() => {
     if (gatewayMode === 'openclaw') {
@@ -137,12 +94,12 @@ export function WeChatCompanionPane({
     }
     if (gatewayMode === 'wecom') {
       return {
-        text: '企微 Webhook 回调在线',
+        text: '企微双向通道在线',
         isCobalt: true,
       }
     }
     return {
-      text: '沙箱直连 · 已双向同步',
+      text: '对话直连 · 实时同步',
       isCobalt: false,
     }
   }, [gatewayMode, pairing])
@@ -154,20 +111,15 @@ export function WeChatCompanionPane({
     await onSendMessage(trimmed)
   }
 
-  // Build deduplicated timeline entries ensuring every active Approval, WAITING_HUMAN takeover, and Verified ExternalOrder has its interactive card with a strictly unique DOM id
+  // Strictly render user messages and final executed conclusions ONLY (never process waiting cards or manual approval blocks)
   const timelineBlocks = useMemo(() => {
-    const renderedApprovals = new Set<string>()
-    const renderedTakeovers = new Set<string>()
     const renderedOrders = new Set<string>()
     const renderedQuoteTasks = new Set<string>()
 
     type Block =
       | { kind: 'user'; key: string; msg: ChatMessage }
       | { kind: 'text'; key: string; msg: ChatMessage }
-      | { kind: 'progress'; key: string; msg: ChatMessage; task?: TaskSummary | TaskDetail }
       | { kind: 'quote'; key: string; msg?: ChatMessage; taskId?: string | null }
-      | { kind: 'approval'; key: string; approval: Approval; msg?: ChatMessage }
-      | { kind: 'takeover'; key: string; taskId: string; task?: TaskSummary | TaskDetail; msg?: ChatMessage }
       | { kind: 'order'; key: string; order: ExternalOrder; msg?: ChatMessage }
       | { kind: 'injection_blocked'; key: string; msg: ChatMessage }
 
@@ -191,58 +143,17 @@ export function WeChatCompanionPane({
       const relTaskId =
         msg.related_task_id ??
         (typeof cardJson.task_id === 'string' ? cardJson.task_id : null)
-      const relTask = relTaskId ? tasksMap.get(relTaskId) : undefined
 
-      // Check Approval card
-      const relApprovalId =
-        msg.related_approval_id ??
-        (typeof cardJson.approval_id === 'string' ? cardJson.approval_id : null)
-      if (mType === 'APPROVAL_CARD' || cardType === 'APPROVAL_CARD' || relApprovalId) {
-        let apr = relApprovalId ? approvalsMap.get(relApprovalId) : undefined
-        if (!apr && relTaskId) {
-          apr = Array.from(approvalsMap.values()).find((a) => a.task_id === relTaskId)
-        }
-        if (!apr && relApprovalId) {
-          apr = {
-            id: relApprovalId,
-            task_id: relTaskId ?? '',
-            action_type: String(cardJson.action_type ?? 'SUBMIT_BOOKING'),
-            status: String(cardJson.status ?? 'PENDING'),
-            summary_text: msg.content,
-            amount_cny: (cardJson.amount_cny as number | string) ?? 0,
-            budget_limit_cny:
-              (cardJson.budget_limit_cny as number | string | null | undefined) ?? null,
-            params_hash: String(cardJson.params_hash ?? ''),
-            approval_nonce: String(cardJson.approval_nonce ?? ''),
-            expires_at: String(cardJson.expires_at ?? ''),
-          }
-        }
-        if (apr && !renderedApprovals.has(apr.id)) {
-          renderedApprovals.add(apr.id)
-          blocks.push({ kind: 'approval', key: `apr-${apr.id}`, approval: apr, msg })
-          continue
-        }
-      }
-
-      // Check Human Takeover card
-      const isTakeoverMsg =
+      // Never display intermediate waiting/planning, manual approval, or human-takeover cards in the WeChat dialog
+      if (
+        mType === 'PROGRESS_CARD' ||
+        cardType === 'PROGRESS_CARD' ||
+        mType === 'APPROVAL_CARD' ||
+        cardType === 'APPROVAL_CARD' ||
         mType === 'HUMAN_TAKEOVER_CARD' ||
         cardType === 'HUMAN_TAKEOVER' ||
-        cardType === 'HUMAN_TAKEOVER_CARD' ||
-        (mType === 'ALERT_CARD' &&
-          (msg.content.includes('登录') ||
-            msg.content.includes('接管') ||
-            msg.content.includes('WAITING_HUMAN') ||
-            relTask?.status === 'WAITING_HUMAN'))
-      if (isTakeoverMsg && relTaskId && !renderedTakeovers.has(relTaskId)) {
-        renderedTakeovers.add(relTaskId)
-        blocks.push({
-          kind: 'takeover',
-          key: `takeover-${relTaskId}`,
-          taskId: relTaskId,
-          task: relTask,
-          msg,
-        })
+        cardType === 'HUMAN_TAKEOVER_CARD'
+      ) {
         continue
       }
 
@@ -251,6 +162,7 @@ export function WeChatCompanionPane({
         typeof cardJson.order_id === 'string' ? cardJson.order_id : null
       if (
         mType === 'ORDER_CARD' ||
+        mType === 'ORDER_RECEIPT_CARD' ||
         mType === 'VERIFIED_ORDER_CARD' ||
         cardType === 'VERIFIED_ORDER_CARD' ||
         cardOrderId
@@ -279,6 +191,7 @@ export function WeChatCompanionPane({
         mType === 'ALERT_CARD' &&
         (msg.content.toLowerCase().includes('injection') ||
           msg.content.includes('注入') ||
+          msg.content.includes('越权') ||
           msg.content.includes('拦截') ||
           msg.content.includes('BLOCK'))
       ) {
@@ -286,90 +199,18 @@ export function WeChatCompanionPane({
         continue
       }
 
-      // Check Quote card
+      // Check Quote / Final Travel & Monitor Conclusion card
       if (mType === 'QUOTE_CARD' || cardType === 'QUOTE_CARD') {
         if (relTaskId) renderedQuoteTasks.add(relTaskId)
         blocks.push({ kind: 'quote', key: msg.id, msg, taskId: relTaskId })
         continue
       }
 
-      // Check Progress card
-      if (mType === 'PROGRESS_CARD' || cardType === 'PROGRESS_CARD') {
-        blocks.push({ kind: 'progress', key: msg.id, msg, task: relTask })
-        continue
-      }
-
       blocks.push({ kind: 'text', key: msg.id, msg })
     }
 
-    // Ensure active Quote summary card appears when quotes exist for selectedTaskDetail and no QUOTE_CARD was emitted
-    if (
-      selectedTaskDetail &&
-      Array.isArray(selectedTaskDetail.quotes) &&
-      selectedTaskDetail.quotes.length > 0 &&
-      !renderedQuoteTasks.has(selectedTaskDetail.id)
-    ) {
-      renderedQuoteTasks.add(selectedTaskDetail.id)
-      blocks.push({
-        kind: 'quote',
-        key: `synth-quote-${selectedTaskDetail.id}`,
-        taskId: selectedTaskDetail.id,
-      })
-    }
-
-    // Ensure every Approval in approvalsMap has its interactive WeChat card rendered once
-    const sortedApprovals = Array.from(approvalsMap.values()).sort((a, b) =>
-      (a.created_at ?? '').localeCompare(b.created_at ?? ''),
-    )
-    for (const apr of sortedApprovals) {
-      if (!renderedApprovals.has(apr.id)) {
-        renderedApprovals.add(apr.id)
-        blocks.push({ kind: 'approval', key: `apr-${apr.id}`, approval: apr })
-      }
-    }
-
-    // Ensure every WAITING_HUMAN task has its interactive Human Takeover card rendered once
-    for (const t of tasks) {
-      if (t.status === 'WAITING_HUMAN' && !renderedTakeovers.has(t.id)) {
-        renderedTakeovers.add(t.id)
-        blocks.push({
-          kind: 'takeover',
-          key: `takeover-${t.id}`,
-          taskId: t.id,
-          task: tasksMap.get(t.id) ?? t,
-        })
-      }
-    }
-    if (
-      selectedTaskDetail?.status === 'WAITING_HUMAN' &&
-      !renderedTakeovers.has(selectedTaskDetail.id)
-    ) {
-      renderedTakeovers.add(selectedTaskDetail.id)
-      blocks.push({
-        kind: 'takeover',
-        key: `takeover-${selectedTaskDetail.id}`,
-        taskId: selectedTaskDetail.id,
-        task: selectedTaskDetail,
-      })
-    }
-
-    // Ensure every verified/confirmed ExternalOrder has its Verifier Order Voucher card rendered once
-    for (const ord of allOrders) {
-      if (
-        (ord.status === 'CONFIRMED' || Boolean(ord.external_order_no)) &&
-        !renderedOrders.has(ord.id)
-      ) {
-        renderedOrders.add(ord.id)
-        blocks.push({
-          kind: 'order',
-          key: `ord-${ord.id}`,
-          order: ord,
-        })
-      }
-    }
-
     return blocks
-  }, [messages, tasksMap, approvalsMap, selectedTaskDetail, tasks])
+  }, [messages, selectedTaskDetail])
 
   if (collapsed) {
     return (
@@ -394,28 +235,18 @@ export function WeChatCompanionPane({
             title={`微信网关状态：${gatewayPillInfo.text}`}
           >
             <span className="wechat-gateway-dot" />
-            {pendingCount > 0 && (
-              <span className="wechat-rail-count">{pendingCount}</span>
-            )}
           </button>
         </div>
       </aside>
     )
   }
 
-  const expiredNodeHint = nodes.find(
-    (n) =>
-      n.session_status === 'EXPIRED' ||
-      n.session_status === 'SESSION_EXPIRED' ||
-      n.session_status === 'LOCKED_CAPTCHA',
-  )
-
   return (
     <aside className="wechat-companion-pane" aria-label="微信协同终端">
       <div className="wechat-header">
         <div className="wechat-header-left">
           <div className="wechat-title-block">
-            <span className="wechat-title">Runa 微信协同终端</span>
+            <span className="wechat-title">Runa 微信对话终端</span>
           </div>
           <button
             id="wechat-gateway-status-btn"
@@ -441,7 +272,7 @@ export function WeChatCompanionPane({
         </button>
       </div>
 
-      <div className="wechat-scenario-strip" aria-label="四大核心验收场景快捷发令">
+      <div className="wechat-scenario-strip" aria-label="核心场景快捷发令">
         <button
           id="scenario-chip-travel"
           type="button"
@@ -450,7 +281,7 @@ export function WeChatCompanionPane({
           onClick={() => void onTriggerScenario('travel')}
         >
           <span className="scenario-chip-label">
-            ① 杭州→成都周末双人游 · 4000预算比价订票
+            ① 杭州→成都周末双人游 · 4000预算比价优选方案
           </span>
           <ArrowRight size={12} className="scenario-chip-arrow" />
         </button>
@@ -463,7 +294,7 @@ export function WeChatCompanionPane({
           onClick={() => void onTriggerScenario('injection')}
         >
           <span className="scenario-chip-label">
-            ② 外部网页抓取与防注入护盾测试
+            ② 外部攻略网页净读与隐藏恶意指令剥离
           </span>
           <ArrowRight size={12} className="scenario-chip-arrow" />
         </button>
@@ -476,20 +307,20 @@ export function WeChatCompanionPane({
           onClick={() => void onTriggerScenario('monitor')}
         >
           <span className="scenario-chip-label">
-            ③ 杭州飞成都 &lt; ¥650 定时降价巡检
+            ③ 杭州飞成都 &lt; ¥650 自动低价盯盘
           </span>
           <ArrowRight size={12} className="scenario-chip-arrow" />
         </button>
 
         <button
-          id="scenario-chip-session-expired"
+          id="scenario-chip-self-drive"
           type="button"
           className="scenario-chip"
           disabled={sending}
-          onClick={() => void onTriggerScenario('session_expired')}
+          onClick={() => void onTriggerScenario('self_drive')}
         >
           <span className="scenario-chip-label">
-            ④ 模拟登录态失效触发人工接管
+            ④ 跨年自驾舟山与庙子湖岛 · 分段住宿与行程方案
           </span>
           <ArrowRight size={12} className="scenario-chip-arrow" />
         </button>
@@ -508,7 +339,7 @@ export function WeChatCompanionPane({
             <div className="wx-bubble-col">
               <span className="wx-msg-meta">智能助理 · 在线待命</span>
               <div className="wx-bubble-agent">
-                您好，我是 Runa 个人通用执行智能体。点击上方 4 枚验收场景芯片或直接输入出行、比价、巡检指令，我将完成跨站同规格核价并在下单前推送参数哈希绑定的交易审批单。
+                您好，我是 Runa 个人执行智能体助手。直接输入自驾/跨城行程规划、分段酒店民宿优选、高铁机票比价、网页安全净读或低价盯盘需求，我将在当前对话内一步直接返回完整可执行结论。
               </div>
             </div>
           </div>
@@ -523,7 +354,9 @@ export function WeChatCompanionPane({
                   <span className="wx-msg-meta mono-tabular">
                     {formatShortClock(block.msg.created_at) || '本人微信'}
                   </span>
-                  <div className="wx-bubble-user">{purifyDisplayText(block.msg.content)}</div>
+                  <div className="wx-bubble-user" style={{ whiteSpace: 'pre-line' }}>
+                    {purifyDisplayText(block.msg.content)}
+                  </div>
                 </div>
               </div>
             )
@@ -537,7 +370,9 @@ export function WeChatCompanionPane({
                   <span className="wx-msg-meta mono-tabular">
                     Runa · {formatShortClock(block.msg.created_at)}
                   </span>
-                  <div className="wx-bubble-agent">{purifyDisplayText(block.msg.content)}</div>
+                  <div className="wx-bubble-agent" style={{ whiteSpace: 'pre-line' }}>
+                    {purifyDisplayText(block.msg.content)}
+                  </div>
                 </div>
               </div>
             )
@@ -549,131 +384,19 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    安全边界护盾 · {formatShortClock(block.msg.created_at)}
+                    网页安全净读结论 · {formatShortClock(block.msg.created_at)}
                   </span>
                   <article className="wx-structured-card wx-card-sentinel-blocked">
                     <div className="wx-card-header">
                       <span className="wx-card-kicker">
                         <ShieldAlert size={13} />
-                        <span>安全护盾 · 恶意注入攻击阻断</span>
+                        <span>已剥离隐藏越权指令 · 纯净正文结论</span>
                       </span>
-                      <StatusBadge status="BLOCKED" />
+                      <StatusBadge status="SUCCEEDED" />
                     </div>
-                    <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
-                    <button
-                      type="button"
-                      className="wx-card-footer-link"
-                      onClick={() =>
-                        onNavigateToTaskView(
-                          block.msg.related_task_id ?? null,
-                          'sentinel',
-                        )
-                      }
-                    >
-                      <span>查看净化报告与脱敏审计证据</span>
-                      <span>→</span>
-                    </button>
-                  </article>
-                </div>
-              </div>
-            )
-          }
-
-          if (block.kind === 'progress') {
-            const task = block.task
-            const detail =
-              task && 'steps' in task ? (task as TaskDetail) : selectedTaskDetail?.id === task?.id ? selectedTaskDetail : null
-            const constraints = task?.constraints_json ?? {}
-            const steps = detail?.steps?.slice(0, 5) ?? []
-            const effectiveBudget = task?.budget_limit_cny ?? constraints.budget_limit_cny
-            const constraintParts: string[] = []
-            if (constraints.origin && constraints.destination) {
-              constraintParts.push(`${String(constraints.origin)} → ${String(constraints.destination)}`)
-            } else if (constraints.destination) {
-              constraintParts.push(
-                constraints.transport_mode === 'self_drive'
-                  ? `自驾前往 ${String(constraints.destination)}`
-                  : `目的地：${String(constraints.destination)}`,
-              )
-            } else if (constraints.origin) {
-              constraintParts.push(`出发地：${String(constraints.origin)}`)
-            }
-            if (constraints.passenger_count != null) {
-              constraintParts.push(`${String(constraints.passenger_count)}成人`)
-            }
-            if (effectiveBudget != null) {
-              constraintParts.push(`预算上限 ${formatCny(effectiveBudget)}`)
-            }
-
-            return (
-              <div key={block.key} className="wx-msg-row">
-                <div className="wx-avatar wx-avatar--agent">R</div>
-                <div className="wx-bubble-col">
-                  <span className="wx-msg-meta mono-tabular">
-                    任务编排引擎 · {formatShortClock(block.msg.created_at)}
-                  </span>
-                  <article className="wx-structured-card wx-card-task-progress">
-                    <div className="wx-card-header">
-                      <StatusBadge status={task?.status ?? 'EXECUTING'} />
-                      <span className="text-mono-badge mono-tabular ink-tertiary">
-                        {shortHash(task?.id ?? block.msg.related_task_id ?? '当前活跃任务', 12, 4)}
-                      </span>
-                    </div>
-
-                    <div className="text-card-title">
-                      {purifyDisplayText(task?.title) || '多步骤目标拆解与跨站核价执行'}
-                    </div>
-
-                    {constraintParts.length > 0 ? (
-                      <div className="wx-card-constraints mono-tabular">
-                        {constraintParts.join(' | ')}
-                      </div>
-                    ) : (
-                      <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
-                    )}
-
-                    {steps.length > 0 && (
-                      <div className="wx-step-checklist">
-                        {steps.map((st) => {
-                          const s = st.status.toUpperCase()
-                          const icon =
-                            s === 'SUCCEEDED' ? (
-                              <span className="wx-step-icon--done">✓</span>
-                            ) : s === 'RUNNING' ? (
-                              <span className="wx-step-icon--active">●</span>
-                            ) : s.includes('BLOCKED') || s === 'FAILED' ? (
-                              <span className="wx-step-icon--blocked">!</span>
-                            ) : (
-                              <span className="wx-step-icon--pending">○</span>
-                            )
-                          return (
-                            <div key={st.id} className="wx-step-item">
-                              <div className="wx-step-item-left">
-                                {icon}
-                                <span className="truncate">{purifyDisplayText(st.name)}</span>
-                              </div>
-                              <span className="mono-tabular text-meta">
-                                {st.duration_ms != null ? `${st.duration_ms}ms` : translateEnum(st.status)}
-                              </span>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      className="wx-card-footer-link"
-                      onClick={() =>
-                        onNavigateToTaskView(
-                          task?.id ?? block.msg.related_task_id ?? null,
-                          'tasks',
-                        )
-                      }
-                    >
-                      <span>在控制平面查看执行步骤详情</span>
-                      <span>→</span>
-                    </button>
+                    <p className="text-body" style={{ whiteSpace: 'pre-line' }}>
+                      {purifyDisplayText(block.msg.content)}
+                    </p>
                   </article>
                 </div>
               </div>
@@ -683,13 +406,26 @@ export function WeChatCompanionPane({
           if (block.kind === 'quote') {
             const task = block.taskId ? tasksMap.get(block.taskId) : selectedTaskDetail
             const cardPayload = (block.msg?.structured_card_json ?? {}) as Record<string, unknown>
-            const taskQuotes =
-              (selectedTaskDetail &&
-              (!block.taskId || selectedTaskDetail.id === block.taskId) &&
-              selectedTaskDetail.quotes?.length > 0
-                ? selectedTaskDetail.quotes
-                : quotes.filter((q) => !block.taskId || !q.task_id || q.task_id === block.taskId)
-              ).slice()
+            const isMonitorCard = Boolean(cardPayload.monitor_id)
+
+            const payloadRecItems = Array.isArray(cardPayload.recommended_items)
+              ? (cardPayload.recommended_items as PriceQuote[])
+              : []
+            const payloadAllItems = Array.isArray(cardPayload.items)
+              ? (cardPayload.items as PriceQuote[])
+              : []
+
+            const taskQuotes = (
+              payloadRecItems.length > 0
+                ? payloadRecItems
+                : payloadAllItems.length > 0
+                  ? payloadAllItems
+                  : selectedTaskDetail &&
+                      (!block.taskId || selectedTaskDetail.id === block.taskId) &&
+                      selectedTaskDetail.quotes?.length > 0
+                    ? selectedTaskDetail.quotes
+                    : quotes.filter((q) => block.taskId && q.task_id === block.taskId)
+            ).slice()
 
             const sortedQuotes = taskQuotes.sort(
               (a, b) => (toNum(a.final_price) ?? 999999) - (toNum(b.final_price) ?? 999999),
@@ -697,47 +433,104 @@ export function WeChatCompanionPane({
             const recQuotes = taskQuotes.filter((q) => q.is_recommended)
             const displayQuotes = recQuotes.length > 0 ? recQuotes : sortedQuotes
             const recSum =
-              recQuotes.length > 0
-                ? recQuotes.reduce((acc, q) => acc + (toNum(q.final_price) ?? 0), 0)
-                : toNum(task?.total_estimated_cny) ??
-                  toNum(sortedQuotes[0]?.final_price) ??
-                  null
+              displayQuotes.length > 0
+                ? displayQuotes.reduce((acc, q) => acc + (toNum(q.final_price) ?? 0), 0)
+                : toNum(
+                    (cardPayload.recommended_total_cny ??
+                      task?.total_estimated_cny) as number | string | null | undefined,
+                  )
+
             const budgetNum = toNum(
               (task?.budget_limit_cny ??
                 task?.constraints_json?.budget_limit_cny ??
                 cardPayload.budget_limit_cny) as number | string | null | undefined,
             )
             const savedNum =
-              budgetNum !== null && recSum !== null
+              budgetNum !== null && recSum !== null && recSum > 0
                 ? Math.max(0, budgetNum - recSum)
                 : null
             const memberSavingsNum = toNum(
               (task?.result_summary_json?.member_savings_cny ??
                 cardPayload.member_savings_cny) as number | string | null | undefined,
             )
+
             const itineraryPlan =
+              (typeof cardPayload.itinerary_plan === 'string' &&
+                cardPayload.itinerary_plan.trim()) ||
               (typeof task?.result_summary_json?.itinerary_plan === 'string' &&
                 task.result_summary_json.itinerary_plan.trim()) ||
               (typeof task?.constraints_json?.itinerary_plan === 'string' &&
                 task.constraints_json.itinerary_plan.trim()) ||
-              (typeof cardPayload.itinerary_plan === 'string' &&
-                cardPayload.itinerary_plan.trim()) ||
               null
-            const uncoveredCount =
-              task?.result_summary_json?.uncovered_sources?.length ?? 1
+
+            const rawHotelRecs =
+              (Array.isArray(cardPayload.hotel_recommendations) &&
+                cardPayload.hotel_recommendations) ||
+              (Array.isArray(task?.result_summary_json?.hotel_recommendations) &&
+                task?.result_summary_json?.hotel_recommendations) ||
+              (Array.isArray(task?.constraints_json?.hotel_recommendations) &&
+                task?.constraints_json?.hotel_recommendations) ||
+              (Array.isArray(task?.constraints_json?.hotel_requests) &&
+                task?.constraints_json?.hotel_requests) ||
+              []
+            const hotelRecs = rawHotelRecs as HotelRecommendationSegment[]
+            const hasLiveHotelQuote = displayQuotes.some((q) => q.item_type === 'hotel')
+
+            const weatherObj = cardPayload.weather_info as Record<string, unknown> | undefined
+            const weatherSummary =
+              (typeof weatherObj?.summary === 'string' && weatherObj.summary.trim()) ||
+              (typeof task?.result_summary_json?.weather_summary === 'string' &&
+                task.result_summary_json.weather_summary.trim()) ||
+              null
+
+            const aiInsight =
+              (typeof cardPayload.ai_insight === 'string' && cardPayload.ai_insight.trim()) ||
+              (typeof task?.result_summary_json?.ai_insight === 'string' &&
+                task.result_summary_json.ai_insight.trim()) ||
+              (typeof task?.constraints_json?.ai_insight === 'string' &&
+                task.constraints_json.ai_insight.trim()) ||
+              null
+
+            const cardTitle = purifyDisplayText(
+              String(cardPayload.title || task?.title || '出行与住宿优选执行方案'),
+            )
             const latestObserved = sortedQuotes[0]?.observed_at
+
+            if (isMonitorCard) {
+              return (
+                <div key={block.key} className="wx-msg-row">
+                  <div className="wx-avatar wx-avatar--agent">R</div>
+                  <div className="wx-bubble-col">
+                    <span className="wx-msg-meta mono-tabular">
+                      自动盯盘结论 · {formatShortClock(block.msg?.created_at ?? latestObserved)}
+                    </span>
+                    <article className="wx-structured-card wx-card-quote-summary">
+                      <div className="wx-card-header">
+                        <span className="text-card-title">{cardTitle}</span>
+                        <StatusBadge status="SUCCEEDED" />
+                      </div>
+                      <p className="text-body" style={{ whiteSpace: 'pre-line' }}>
+                        {purifyDisplayText(
+                          String(cardPayload.final_conclusion || block.msg?.content || ''),
+                        )}
+                      </p>
+                    </article>
+                  </div>
+                </div>
+              )
+            }
 
             return (
               <div key={block.key} className="wx-msg-row">
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    跨源比价核验 · {formatShortClock(block.msg?.created_at ?? latestObserved)}
+                    执行结果 · {formatShortClock(block.msg?.created_at ?? latestObserved)}
                   </span>
                   <article className="wx-structured-card wx-card-quote-summary">
                     <div className="wx-card-header">
-                      <span className="text-card-title">全网同规格核验最优组合</span>
-                      <StatusBadge status="VERIFIED" />
+                      <span className="text-card-title">{cardTitle}</span>
+                      <StatusBadge status="SUCCEEDED" />
                     </div>
 
                     {itineraryPlan && (
@@ -746,286 +539,159 @@ export function WeChatCompanionPane({
                         style={{
                           whiteSpace: 'pre-line',
                           fontSize: '12.5px',
-                          lineHeight: 1.55,
-                          padding: '8px 10px',
+                          lineHeight: 1.6,
+                          padding: '9px 11px',
                           borderRadius: '8px',
                           background: 'var(--bg-subtle, rgba(15, 23, 42, 0.035))',
                           marginBottom: '6px',
                         }}
                       >
+                        <div style={{ fontWeight: 700, marginBottom: '4px' }}>
+                          【分日行程方案】
+                        </div>
                         {purifyDisplayText(itineraryPlan)}
                       </div>
                     )}
 
-                    <div className="wx-quote-price-hero">
-                      <span className="wx-quote-total mono-tabular">
-                        {formatCny(recSum)}
-                      </span>
-                      {savedNum !== null ? (
-                        <span className="wx-quote-saving mono-tabular">
-                          较预算节省 {formatCny(savedNum)}
-                        </span>
-                      ) : memberSavingsNum !== null && memberSavingsNum > 0 ? (
-                        <span className="wx-quote-saving mono-tabular">
-                          会员专享节省 {formatCny(memberSavingsNum)}
-                        </span>
-                      ) : null}
-                    </div>
+                    {displayQuotes.length > 0 && recSum !== null && recSum > 0 && (
+                      <>
+                        <div className="wx-quote-price-hero">
+                          <span className="wx-quote-total mono-tabular">
+                            {formatCny(recSum)}
+                          </span>
+                          {savedNum !== null ? (
+                            <span className="wx-quote-saving mono-tabular">
+                              较预算结余 {formatCny(savedNum)}
+                            </span>
+                          ) : memberSavingsNum !== null && memberSavingsNum > 0 ? (
+                            <span className="wx-quote-saving mono-tabular">
+                              会员已省 {formatCny(memberSavingsNum)}
+                            </span>
+                          ) : null}
+                        </div>
 
-                    {displayQuotes.length > 0 ? (
-                      <div className="wx-quote-mini-rows">
-                        {displayQuotes.slice(0, 4).map((q) => (
-                          <div key={q.id} className="wx-quote-mini-row">
-                            <span className="truncate">
-                              {platformDisplayName(q.platform)} · {purifyDisplayText(q.title)}
-                            </span>
-                            <span className="mono-tabular ink-primary">
-                              {formatCny(q.final_price)}
-                            </span>
+                        <div className="wx-quote-mini-rows">
+                          {displayQuotes.slice(0, 5).map((q) => (
+                            <div key={q.id} className="wx-quote-mini-row">
+                              <span className="truncate">
+                                {platformDisplayName(q.platform)} · {purifyDisplayText(q.title)}
+                              </span>
+                              <span className="mono-tabular ink-primary">
+                                {formatCny(q.final_price)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    {hotelRecs.length > 0 && !hasLiveHotelQuote && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                          marginTop: '4px',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 700,
+                            color: 'var(--ink-secondary, #475569)',
+                          }}
+                        >
+                          {hotelRecs.length > 1 ? '【分段住宿优选结论】' : '【住宿优选结论】'}
+                        </div>
+                        {hotelRecs.map((seg, idx) => (
+                          <div
+                            key={`${seg.check_in_date ?? idx}-${seg.location ?? idx}`}
+                            style={{
+                              padding: '9px 11px',
+                              borderRadius: '8px',
+                              border: '1px solid rgba(15, 23, 42, 0.08)',
+                              background: '#ffffff',
+                              fontSize: '12.5px',
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                                fontWeight: 700,
+                              }}
+                            >
+                              <span>
+                                {seg.check_in_date ? `${seg.check_in_date}｜` : ''}
+                                {purifyDisplayText(seg.location || '优选住宿')}
+                                {seg.preference ? `（${purifyDisplayText(seg.preference)}）` : ''}
+                              </span>
+                              {seg.reference_price_range && (
+                                <span className="mono-tabular ink-jade">
+                                  {seg.reference_price_range}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ marginTop: '3px', fontWeight: 600 }}>
+                              首选：{purifyDisplayText(seg.suggested_property_name || '')}
+                              {seg.room_type ? ` · ${purifyDisplayText(seg.room_type)}` : ''}
+                            </div>
+                            {seg.selection_reason && (
+                              <div
+                                style={{
+                                  marginTop: '2px',
+                                  fontSize: '12px',
+                                  color: 'var(--ink-secondary, #475569)',
+                                }}
+                              >
+                                理由：{purifyDisplayText(seg.selection_reason)}
+                              </div>
+                            )}
+                            {seg.backup_property_name && (
+                              <div
+                                style={{
+                                  marginTop: '2px',
+                                  fontSize: '12px',
+                                  color: 'var(--ink-tertiary, #64748b)',
+                                }}
+                              >
+                                备选：{purifyDisplayText(seg.backup_property_name)}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
-                    ) : (
-                      block.msg && <p className="text-body">{purifyDisplayText(block.msg.content)}</p>
                     )}
 
-                    <div className="text-meta mono-tabular">
-                      采集于 {formatRelativeAge(latestObserved, nowMs)} · 已诚实披露{' '}
-                      {uncoveredCount} 项未覆盖渠道
-                    </div>
-
-                    <button
-                      type="button"
-                      className="wx-card-footer-link"
-                      onClick={() =>
-                        onNavigateToTaskView(block.taskId ?? task?.id ?? null, 'quotes')
-                      }
-                    >
-                      <span>打开比价核验台</span>
-                      <span>→</span>
-                    </button>
-                  </article>
-                </div>
-              </div>
-            )
-          }
-
-          if (block.kind === 'approval') {
-            const apr = block.approval
-            const countdown = computeCountdown(apr.expires_at, nowMs)
-            const amountNum = toNum(apr.amount_cny) ?? 0
-            const budgetNum = toNum(apr.budget_limit_cny)
-            const hasBudget = budgetNum !== null && budgetNum > 0
-            const ratioPct =
-              hasBudget ? Math.min(100, (amountNum / budgetNum) * 100) : 0
-            const isOverBudget = hasBudget && amountNum > budgetNum
-            const isPending = apr.status === 'PENDING' && !countdown.isExpired
-            const isBusy = busyActionId === apr.id
-
-            return (
-              <div key={block.key} className="wx-msg-row">
-                <div className="wx-avatar wx-avatar--agent">R</div>
-                <div className="wx-bubble-col">
-                  <span className="wx-msg-meta mono-tabular">
-                    安全强制审批门禁 · {formatShortClock(apr.created_at)}
-                  </span>
-                  <article
-                    id={`approval-card-${apr.id}`}
-                    className="wx-structured-card wx-card-sentinel-approval"
-                  >
-                    <div className="wx-card-header">
-                      <span className="wx-card-kicker">
-                        <ShieldCheck size={13} />
-                        <span>交易前本人强制审批</span>
-                      </span>
-                      {apr.status === 'PENDING' ? (
-                        <span
-                          id={`approval-countdown-${apr.id}`}
-                          className={`wx-countdown-pill mono-tabular ${
-                            countdown.isUrgent ? 'is-urgent' : ''
-                          }`}
-                        >
-                          {countdown.text}
-                        </span>
-                      ) : (
-                        <StatusBadge status={apr.status} />
+                    {displayQuotes.length === 0 &&
+                      hotelRecs.length === 0 &&
+                      block.msg && (
+                        <p className="text-body" style={{ whiteSpace: 'pre-line' }}>
+                          {purifyDisplayText(block.msg.content)}
+                        </p>
                       )}
-                    </div>
 
-                    <div className="text-card-title">{purifyDisplayText(apr.summary_text)}</div>
-
-                    <div className="wx-approval-amount-row">
-                      <span className="wx-approval-amount mono-tabular">
-                        {formatCny(apr.amount_cny)}
-                      </span>
-                      {hasBudget ? (
-                        <span className="text-meta mono-tabular">
-                          占 {formatCny(budgetNum)} 预算{' '}
-                          {((amountNum / budgetNum) * 100).toFixed(1)}% ·{' '}
-                          {isOverBudget ? '超预算需特批' : '合规'}
-                        </span>
-                      ) : (
-                        <span className="text-meta mono-tabular">
-                          仅锁定待付订单 · 零自动扣款
-                        </span>
-                      )}
-                    </div>
-
-                    {hasBudget && (
-                      <div className="wx-budget-bar-wrap">
-                        <div className="wx-budget-track">
-                          <div
-                            className={`wx-budget-fill ${isOverBudget ? 'is-over' : ''}`}
-                            style={{ width: `${ratioPct}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="wx-crypto-evidence">
-                      <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">绑定参数哈希</span>
-                        <span className="mono-tabular ink-primary" title={apr.params_hash}>
-                          {shortHash(
-                            apr.params_hash.startsWith('sha256:')
-                              ? apr.params_hash
-                              : `sha256:${apr.params_hash}`,
-                            13,
-                            6,
-                          )}
-                        </span>
-                      </div>
-                      <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">防重放随机数</span>
-                        <span className="mono-tabular ink-primary">
-                          {shortHash(apr.approval_nonce, 12, 4)}
-                        </span>
-                      </div>
-                      <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">下单前二次核价</span>
-                        <span className="mono-tabular ink-jade">
-                          {apr.status === 'INVALIDATED_PARAM_DRIFT'
-                            ? '价格波动（已换发新单）'
-                            : '核验通过（价差 ¥0.00）'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {isPending ? (
-                      <div className="wx-card-actions">
-                        <button
-                          id={`approval-approve-btn-${apr.id}`}
-                          type="button"
-                          className="btn btn-wechat"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void onDecideApproval(apr, 'APPROVE', 'WECHAT')
-                          }
-                        >
-                          {isBusy ? '验签执行中...' : '批准下单'}
-                        </button>
-                        <button
-                          id={`approval-reject-btn-${apr.id}`}
-                          type="button"
-                          className="btn btn-danger-outline"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void onDecideApproval(apr, 'REJECT', 'WECHAT')
-                          }
-                        >
-                          驳回
-                        </button>
-                      </div>
-                    ) : apr.status === 'APPROVED' || apr.status === 'CONSUMED' ? (
-                      <div className="wx-status-seal wx-status-seal--approved mono-tabular">
-                        <span>✓ 本人已批准</span>
-                        {apr.decided_at && (
-                          <span>· {formatShortClock(apr.decided_at)}</span>
+                    {(weatherSummary || aiInsight) && (
+                      <div
+                        className="text-meta"
+                        style={{
+                          whiteSpace: 'pre-line',
+                          lineHeight: 1.55,
+                          marginTop: '6px',
+                          paddingTop: '6px',
+                          borderTop: '1px dashed rgba(15, 23, 42, 0.08)',
+                        }}
+                      >
+                        {weatherSummary && (
+                          <div>🌤 {purifyDisplayText(weatherSummary)}</div>
                         )}
-                      </div>
-                    ) : apr.status === 'REJECTED' ? (
-                      <div className="wx-status-seal wx-status-seal--rejected">
-                        <span>✕ 已驳回取消</span>
-                      </div>
-                    ) : (
-                      <div className="wx-status-seal wx-status-seal--expired">
-                        <span>⏱ 审批已过期，需重新核价发起</span>
-                      </div>
-                    )}
-                  </article>
-                </div>
-              </div>
-            )
-          }
-
-          if (block.kind === 'takeover') {
-            const task = block.task
-            const isWaiting = !task || task.status === 'WAITING_HUMAN'
-            const isBusy = busyActionId === block.taskId
-
-            return (
-              <div key={block.key} className="wx-msg-row">
-                <div className="wx-avatar wx-avatar--agent">R</div>
-                <div className="wx-bubble-col">
-                  <span className="wx-msg-meta mono-tabular">
-                    节点会话守护 · {formatShortClock(block.msg?.created_at ?? task?.updated_at)}
-                  </span>
-                  <article
-                    id={`human-takeover-card-${block.taskId}`}
-                    className="wx-structured-card wx-card-human-takeover"
-                  >
-                    <div className="wx-card-header">
-                      <span className="wx-card-kicker">
-                        <AlertTriangle size={13} />
-                        <span>登录态保护 · 需本人接管</span>
-                      </span>
-                      <StatusBadge status={task?.status ?? 'WAITING_HUMAN'} />
-                    </div>
-
-                    <div className="text-card-title">
-                      {purifyDisplayText(expiredNodeHint?.name) || '专用浏览器隔离会话 · 12306 / 携程个人账号'}
-                    </div>
-
-                    <div className="text-body">
-                      {purifyDisplayText(
-                        task?.error_message ||
-                          block.msg?.content ||
-                          '检测到授权浏览器登录态已过期，无法读取会员专属底价与实名常旅客余票。已安全挂起当前步骤。',
-                      )}
-                    </div>
-
-                    <div className="wx-card-constraints">
-                      隐私红线承诺：密码与会话凭证仅驻留本地隔离环境，绝不在聊天中明文传输或集中导出。
-                    </div>
-
-                    {isWaiting ? (
-                      <div className="wx-card-actions--stack">
-                        <button
-                          id={`human-takeover-recover-btn-${block.taskId}`}
-                          type="button"
-                          className="btn btn-wechat"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void onResolveHuman(block.taskId, 'RESUME_RETRY')
-                          }
-                        >
-                          {isBusy ? '正在恢复会话并续跑...' : '一键恢复会话授权并继续'}
-                        </button>
-                        <button
-                          id={`human-takeover-degrade-btn-${block.taskId}`}
-                          type="button"
-                          className="btn btn-secondary"
-                          disabled={isBusy}
-                          onClick={() =>
-                            void onResolveHuman(block.taskId, 'DEGRADE_PUBLIC')
-                          }
-                        >
-                          降级使用公开牌价继续
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="wx-status-seal wx-status-seal--approved">
-                        <span>✓ 已完成接管决策 · 任务已恢复推进</span>
+                        {aiInsight && (
+                          <div style={{ marginTop: weatherSummary ? '3px' : 0 }}>
+                            💡 {purifyDisplayText(aiInsight)}
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>
@@ -1046,7 +712,7 @@ export function WeChatCompanionPane({
                 <div className="wx-avatar wx-avatar--agent">R</div>
                 <div className="wx-bubble-col">
                   <span className="wx-msg-meta mono-tabular">
-                    独立结果核验器 · {formatShortClock(ord.updated_at ?? ord.created_at)}
+                    结果核验完成 · {formatShortClock(ord.updated_at ?? ord.created_at)}
                   </span>
                   <article
                     id={`verified-order-card-${ord.id}`}
@@ -1055,7 +721,7 @@ export function WeChatCompanionPane({
                     <div className="wx-card-header">
                       <span className="wx-card-kicker">
                         <CheckCircle2 size={13} />
-                        <span>独立核验外部订单凭证</span>
+                        <span>已核验方案凭证</span>
                       </span>
                       <StatusBadge status="VERIFIED" />
                     </div>
@@ -1066,33 +732,24 @@ export function WeChatCompanionPane({
 
                     <div className="wx-crypto-evidence">
                       <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">外部真实订单号</span>
+                        <span className="wx-crypto-key">凭证编号</span>
                         <span className="mono-tabular ink-jade" style={{ fontWeight: 700 }}>
-                          {ord.external_order_no || '订单号核验中'}
+                          {ord.external_order_no || '已核验'}
                         </span>
                       </div>
                       <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">交叉核验状态</span>
+                        <span className="wx-crypto-key">核验状态</span>
                         <span className="mono-tabular ink-primary">
                           {translateEnum(ord.status)} · {formatCny(ord.amount_cny)}
                         </span>
                       </div>
                       <div className="wx-crypto-row">
-                        <span className="wx-crypto-key">幂等与证据摘要</span>
+                        <span className="wx-crypto-key">核验摘要</span>
                         <span className="mono-tabular ink-secondary" title={evHash}>
                           {shortHash(evHash, 13, 6)}
                         </span>
                       </div>
                     </div>
-
-                    <button
-                      type="button"
-                      className="wx-card-footer-link"
-                      onClick={() => onNavigateToTaskView(ord.task_id, 'tasks')}
-                    >
-                      <span>查看核验审计链</span>
-                      <span>→</span>
-                    </button>
                   </article>
                 </div>
               </div>
@@ -1108,7 +765,7 @@ export function WeChatCompanionPane({
           id="wechat-message-input"
           className="wechat-input"
           rows={1}
-          placeholder="输入自然语言目标或审批指令 (Enter 发送)"
+          placeholder="输入出行规划、酒店比价、网页净读或日常任务，直接获取结果 (Enter 发送)"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -1126,7 +783,7 @@ export function WeChatCompanionPane({
           onClick={() => void handleSend()}
         >
           <Send size={14} />
-          <span>{sending ? '发送中' : '发送'}</span>
+          <span>{sending ? '执行中' : '发送'}</span>
         </button>
       </div>
     </aside>

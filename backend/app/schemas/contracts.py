@@ -140,6 +140,7 @@ class TaskCreateRequest(BaseModel):
     budget_limit_cny: float | None = None
     scenario_type: str | None = None
     fault_injection: str | None = None
+    require_approval: bool | None = None
 
 
 class TaskCancelRequest(BaseModel):

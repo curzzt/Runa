@@ -12,19 +12,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import runtime_config, settings
-from app.core.orchestrator import (
-    create_and_run_task,
-    handle_approval_decision,
-    parse_quick_wechat_command,
-    resolve_human_takeover,
-)
+from app.core.orchestrator import create_and_run_task
 from app.core.sentinel import record_audit_log
 from app.database import db_manager, get_db
 from app.infra.kafka_bus import kafka_bus
 from app.infra.redis_store import redis_store
 from app.infra.wecom_client import WeComCryptoError, WeComInboundMessage, wecom_client
 from app.infra.ws_hub import ws_hub
-from app.models.entities import Approval, ChatMessage, Task
+from app.models.entities import ChatMessage
 from app.schemas.contracts import (
     OpenClawWebhookRequest,
     PairingActionRequest,
@@ -91,14 +86,17 @@ _PAIRING_STATE: dict[str, Any] = {
 async def list_wechat_messages(
     conversation_id: str = Query(default="conv_wechat_primary"),
     limit: int = Query(default=100, ge=1, le=500),
+    include_process_cards: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.desc())
-        .limit(limit)
-    )
+    stmt = select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+    if not include_process_cards:
+        stmt = stmt.where(
+            ChatMessage.msg_type.notin_(
+                ["PROGRESS_CARD", "APPROVAL_CARD", "HUMAN_TAKEOVER_CARD"]
+            )
+        )
+    stmt = stmt.order_by(ChatMessage.created_at.desc()).limit(limit)
     rows = list(db.scalars(stmt).all())
     rows.reverse()
     return [serialize_chat_message(m) for m in rows]
@@ -139,69 +137,7 @@ async def post_wechat_message(
         partition_key=req.sender_id,
     )
 
-    # Support quick text approval/human-resolve commands directly inside WeChat chat
-    quick = parse_quick_wechat_command(req.content)
-    if quick is not None and not req.scenario_type and not req.fault_injection:
-        cmd_kind, explicit_apr_id = quick
-        if cmd_kind in ("APPROVE", "REJECT"):
-            apr: Approval | None = None
-            if explicit_apr_id:
-                apr = db.get(Approval, explicit_apr_id)
-            else:
-                apr = db.scalar(
-                    select(Approval)
-                    .where(Approval.status == "PENDING")
-                    .order_by(Approval.created_at.desc())
-                )
-            if apr is not None:
-                inbound.related_task_id = apr.task_id
-                inbound.related_approval_id = apr.id
-                db.commit()
-                res = await handle_approval_decision(
-                    db,
-                    approval=apr,
-                    decision=cmd_kind,
-                    expected_params_hash=apr.params_hash,
-                    approval_nonce=apr.approval_nonce,
-                    decision_channel="WECHAT",
-                    decision_by=req.sender_id,
-                )
-                task = db.get(Task, apr.task_id)
-                return {
-                    "inbound_message": serialize_chat_message(inbound),
-                    "ack_message": None,
-                    "task_id": apr.task_id,
-                    "task_status": res["task_status"],
-                    "approval_result": res,
-                    "task": serialize_task_summary(task) if task else None,
-                }
-
-        if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE", "HUMAN_PAYMENT_CONFIRMED"):
-            waiting_task = db.scalar(
-                select(Task)
-                .where(Task.status == "WAITING_HUMAN")
-                .order_by(Task.updated_at.desc())
-            )
-            if waiting_task is not None:
-                inbound.related_task_id = waiting_task.id
-                db.commit()
-                resolution = (
-                    "PAYMENT_CONFIRMED"
-                    if cmd_kind == "HUMAN_PAYMENT_CONFIRMED"
-                    else ("RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC")
-                )
-                t_summary = await resolve_human_takeover(
-                    db, task=waiting_task, resolution=resolution
-                )
-                return {
-                    "inbound_message": serialize_chat_message(inbound),
-                    "ack_message": None,
-                    "task_id": waiting_task.id,
-                    "task_status": t_summary["status"],
-                    "task": t_summary,
-                }
-
-    # Standard natural-language goal execution
+    # Direct end-to-end execution delivering final conclusion in WeChat
     task, ack_msg, outbound_msgs = await create_and_run_task(
         db,
         raw_input=req.content,
@@ -211,6 +147,7 @@ async def post_wechat_message(
         scenario_type=req.scenario_type,
         fault_injection=req.fault_injection,
         emit_wechat_cards=True,
+        direct_conclusion_mode=(False if req.fault_injection else True),
     )
     inbound.related_task_id = task.id
     db.commit()
@@ -287,95 +224,6 @@ async def openclaw_weixin_webhook(
 
     await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
 
-    # Support quick WeChat text commands (同意/批准/拒绝/恢复重试/改用公开价继续) from real OpenClaw WeChat
-    quick = parse_quick_wechat_command(req.text)
-    if quick is not None and not req.fault_injection:
-        cmd_kind, explicit_apr_id = quick
-        if cmd_kind in ("APPROVE", "REJECT"):
-            apr = (
-                db.get(Approval, explicit_apr_id)
-                if explicit_apr_id
-                else db.scalar(
-                    select(Approval)
-                    .where(Approval.status == "PENDING")
-                    .order_by(Approval.created_at.desc())
-                )
-            )
-            if apr is not None:
-                inbound.related_task_id = apr.task_id
-                inbound.related_approval_id = apr.id
-                db.commit()
-                res = await handle_approval_decision(
-                    db,
-                    approval=apr,
-                    decision=cmd_kind,
-                    expected_params_hash=apr.params_hash,
-                    approval_nonce=apr.approval_nonce,
-                    decision_channel="WECHAT",
-                    decision_by=req.from_wxid,
-                )
-                recent_out = list(
-                    db.scalars(
-                        select(ChatMessage)
-                        .where(
-                            ChatMessage.related_task_id == apr.task_id,
-                            ChatMessage.direction == "OUTBOUND",
-                        )
-                        .order_by(ChatMessage.created_at.desc())
-                        .limit(1)
-                    ).all()
-                )
-                reply_text = _purify_wechat_reply_text(
-                    recent_out[0].content
-                    if recent_out
-                    else f"已完成审批处理，当前任务状态：{res['task_status']}"
-                )
-                return {
-                    "accepted": True,
-                    "deduplicated": False,
-                    "task_id": apr.task_id,
-                    "task_status": res["task_status"],
-                    "reply_text": reply_text,
-                }
-
-        if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE"):
-            waiting_task = db.scalar(
-                select(Task)
-                .where(Task.status == "WAITING_HUMAN")
-                .order_by(Task.updated_at.desc())
-            )
-            if waiting_task is not None:
-                inbound.related_task_id = waiting_task.id
-                db.commit()
-                resolution = (
-                    "RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC"
-                )
-                t_summary = await resolve_human_takeover(
-                    db, task=waiting_task, resolution=resolution
-                )
-                recent_out = list(
-                    db.scalars(
-                        select(ChatMessage)
-                        .where(
-                            ChatMessage.related_task_id == waiting_task.id,
-                            ChatMessage.direction == "OUTBOUND",
-                        )
-                        .order_by(ChatMessage.created_at.desc())
-                        .limit(1)
-                    ).all()
-                )
-                return {
-                    "accepted": True,
-                    "deduplicated": False,
-                    "task_id": waiting_task.id,
-                    "task_status": t_summary["status"],
-                    "reply_text": _purify_wechat_reply_text(
-                        recent_out[0].content
-                        if recent_out
-                        else "已完成人工协同恢复处理。"
-                    ),
-                }
-
     task, ack_msg, outbound_msgs = await create_and_run_task(
         db,
         raw_input=req.text,
@@ -383,6 +231,7 @@ async def openclaw_weixin_webhook(
         sender_id=req.from_wxid,
         fault_injection=req.fault_injection,
         emit_wechat_cards=True,
+        direct_conclusion_mode=(False if req.fault_injection else True),
     )
     inbound.related_task_id = task.id
     db.commit()
@@ -392,16 +241,13 @@ async def openclaw_weixin_webhook(
     ]
     chosen_msgs = non_ack_msgs if non_ack_msgs else outbound_msgs
 
-    # Merge QUOTE_CARD + APPROVAL_CARD into one crisp, mobile-scannable summary + render PNG card
     from app.infra.card_renderer import render_card_png
     from app.infra.wechat_formatter import (
         build_card_image_url,
-        build_web_deep_link,
         format_compact_wechat_card,
     )
 
     quote_msg = next((m for m in chosen_msgs if m.msg_type == "QUOTE_CARD"), None)
-    apr_msg = next((m for m in chosen_msgs if m.msg_type == "APPROVAL_CARD"), None)
     primary_msg = quote_msg or (chosen_msgs[-1] if chosen_msgs else None)
 
     card_image_id: str | None = None
@@ -412,24 +258,20 @@ async def openclaw_weixin_webhook(
             fallback_content=primary_msg.content,
             card_payload=primary_msg.structured_card_json,
             task_id=task.id,
-            approval_payload=apr_msg.structured_card_json if (quote_msg and apr_msg) else None,
+            approval_payload=None,
         )
         rendered = await render_card_png(
             msg_type=primary_msg.msg_type,
             card_payload=primary_msg.structured_card_json,
-            approval_payload=apr_msg.structured_card_json if (quote_msg and apr_msg) else None,
+            approval_payload=None,
         )
         if rendered is not None:
             card_image_id, _ = rendered
             card_image_url = build_card_image_url(card_image_id)
     else:
-        reply_text = _purify_wechat_reply_text(f"任务已受理：{task.title}")
-
-    deep_link = build_web_deep_link(
-        task_id=task.id,
-        tab="quotes" if quote_msg else "tasks",
-        approval_id=(apr_msg.related_approval_id if apr_msg else None),
-    )
+        reply_text = _purify_wechat_reply_text(
+            str((task.result_summary_json or {}).get("final_conclusion") or f"已完成：{task.title}")
+        )
 
     return {
         "accepted": True,
@@ -439,7 +281,7 @@ async def openclaw_weixin_webhook(
         "reply_text": reply_text,
         "card_image_id": card_image_id,
         "card_image_url": card_image_url,
-        "deep_link_url": deep_link,
+        "deep_link_url": None,
     }
 
 
@@ -559,62 +401,11 @@ async def _process_wecom_inbound_message(
 
             if not text:
                 await wecom_client.send_text(
-                    "已收到您的消息。目前支持文本指令（如“帮我查明天杭州去成都的高铁、机票和亚朵酒店”或“同意/拒绝”审批指令）。",
+                    "请输入文本指令（例如“帮我查明天杭州去上海的高铁和亚朵酒店推荐”或“帮我规划跨年自驾行程与分段住宿”），我将直接为您返回完整执行结果。",
                     to_user=from_user,
                 )
                 return
 
-            # 1. Quick approval / human-takeover commands directly from WeChat
-            quick = parse_quick_wechat_command(text)
-            if quick is not None:
-                cmd_kind, explicit_apr_id = quick
-                if cmd_kind in ("APPROVE", "REJECT"):
-                    apr = (
-                        db.get(Approval, explicit_apr_id)
-                        if explicit_apr_id
-                        else db.scalar(
-                            select(Approval)
-                            .where(Approval.status == "PENDING")
-                            .order_by(Approval.created_at.desc())
-                        )
-                    )
-                    if apr is not None:
-                        if inbound is not None:
-                            inbound.related_task_id = apr.task_id
-                            inbound.related_approval_id = apr.id
-                            db.commit()
-                        await handle_approval_decision(
-                            db,
-                            approval=apr,
-                            decision=cmd_kind,
-                            expected_params_hash=apr.params_hash,
-                            approval_nonce=apr.approval_nonce,
-                            decision_channel="WECOM",
-                            decision_by=from_user,
-                        )
-                        return
-
-                if cmd_kind in ("HUMAN_RESUME", "HUMAN_DEGRADE", "HUMAN_PAYMENT_CONFIRMED"):
-                    waiting_task = db.scalar(
-                        select(Task)
-                        .where(Task.status == "WAITING_HUMAN")
-                        .order_by(Task.updated_at.desc())
-                    )
-                    if waiting_task is not None:
-                        if inbound is not None:
-                            inbound.related_task_id = waiting_task.id
-                            db.commit()
-                        resolution = (
-                            "PAYMENT_CONFIRMED"
-                            if cmd_kind == "HUMAN_PAYMENT_CONFIRMED"
-                            else ("RESUME_RETRY" if cmd_kind == "HUMAN_RESUME" else "DEGRADE_PUBLIC")
-                        )
-                        await resolve_human_takeover(
-                            db, task=waiting_task, resolution=resolution
-                        )
-                        return
-
-            # 2. Full Runa Orchestrator pipeline (outbound messages auto-push to WeCom)
             task, _, _ = await create_and_run_task(
                 db,
                 raw_input=text,
@@ -622,6 +413,7 @@ async def _process_wecom_inbound_message(
                 sender_id=from_user,
                 conversation_id="conv_wechat_primary",
                 emit_wechat_cards=True,
+                direct_conclusion_mode=True,
             )
             if inbound is not None:
                 inbound.related_task_id = task.id
@@ -630,7 +422,7 @@ async def _process_wecom_inbound_message(
         logger.exception("Error processing WeCom inbound message %s: %s", wecom_msg.msg_id, exc)
         try:
             await wecom_client.send_text(
-                f"【Runa 处理异常】执行您的指令时遇到错误：{str(exc)[:240]}",
+                f"执行请求时遇到异常，未能返回最终结论：{str(exc)[:200]}",
                 to_user=wecom_msg.from_user_name,
             )
         except Exception:

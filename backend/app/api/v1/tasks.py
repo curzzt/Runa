@@ -58,6 +58,12 @@ async def create_task(
     req: TaskCreateRequest,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    is_wx = (req.source_channel or "").strip().upper() in (
+        "WECHAT",
+        "OPENCLAW_WEIXIN",
+        "WECOM",
+    )
+    direct_mode = False if req.require_approval else (True if is_wx and not req.fault_injection else False)
     task, _, _ = await create_and_run_task(
         db,
         raw_input=req.raw_input,
@@ -66,7 +72,8 @@ async def create_task(
         explicit_budget=req.budget_limit_cny,
         scenario_type=req.scenario_type,
         fault_injection=req.fault_injection,
-        emit_wechat_cards=True,
+        emit_wechat_cards=is_wx,
+        direct_conclusion_mode=direct_mode,
     )
     audits = list(
         db.scalars(

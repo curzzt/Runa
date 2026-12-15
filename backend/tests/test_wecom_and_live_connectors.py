@@ -470,9 +470,10 @@ async def test_wechat_compact_formatter_textcard_and_png_renderer(live_client: A
         )
         assert "杭州 ↔ 成都" in compact
         assert "¥3,460" in compact
-        assert "回复「同意」" in compact
-        assert "http://47.96.163.206/runa/?task=tsk_demo_99&tab=quotes" in compact
-        assert len(compact.splitlines()) <= 11
+        assert "回复「同意」" not in compact
+        assert "审批" not in compact
+        assert "http://47.96.163.206/runa/" not in compact
+        assert "控制台" not in compact
 
         tc = build_wecom_textcard_spec(
             msg_type="QUOTE_CARD",
@@ -481,7 +482,7 @@ async def test_wechat_compact_formatter_textcard_and_png_renderer(live_client: A
             task_id="tsk_demo_99",
         )
         assert tc is not None
-        assert tc["url"].startswith("http://47.96.163.206/runa/?task=tsk_demo_99")
+        assert "审批" not in tc["btntxt"]
         assert '<div class="highlight">' in tc["description"]
 
         html_out = build_card_html(
@@ -491,6 +492,9 @@ async def test_wechat_compact_formatter_textcard_and_png_renderer(live_client: A
         )
         assert "亚朵官方" in html_out
         assert "¥3,460" in html_out
+        assert "回复「同意」" not in html_out
+        assert "打开 Runa 控制台" not in html_out
+        assert "待本人审批" not in html_out
 
         # Invalid card ID rejected cleanly
         r_bad = await live_client.get("/api/v1/wechat/cards/..evil.png")
@@ -560,5 +564,104 @@ async def test_deepseek_v4_1_flash_payload_and_config_hot_update(live_client: As
     assert cfg["llm_model_display_name"] == "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"
     assert cfg["llm_thinking_enabled"] is True
     assert cfg["llm_reasoning_effort"] == "max"
+
+
+async def test_live_wechat_zero_ota_quotes_still_delivers_complete_zhoushan_final_conclusion(
+    live_client: AsyncClient,
+) -> None:
+    """Even when unauthenticated live OTAs return 0 scraped quotes, WeChat channels must return a complete final conclusion."""
+    zhoushan_prompt = (
+        "12月31号下午自驾去舟山，12月31号晚上住在舟山，最好是亚朵酒店；"
+        "1月1号上午去东极岛庙子湖岛，1月1号晚上住在庙子湖岛民宿，要海景房；"
+        "1月2号下午返程，帮我安排行程和住宿方案"
+    )
+    mock_weather = {
+        "destination": "舟山",
+        "temperature_c": 9.5,
+        "condition": "多云",
+        "wind_kmh": 18.0,
+        "source": "Open-Meteo Live API",
+        "summary": "舟山实时天气：多云，9.5°C，风速 18.0 km/h",
+    }
+
+    with (
+        patch(
+            "app.executors.live_connectors.collect_live_multi_platform_quotes",
+            new=AsyncMock(return_value=([], ["携程（未登录会话）", "亚朵官方（未登录会话）"], None)),
+        ),
+        patch(
+            "app.core.orchestrator.probe_destination_weather",
+            new=AsyncMock(return_value=mock_weather),
+        ),
+        patch(
+            "app.infra.wecom_client.wecom_client.push_runa_outbound_message",
+            new=AsyncMock(return_value={"sent": True}),
+        ),
+    ):
+        headers: dict[str, str] = {}
+        if settings.openclaw_webhook_token:
+            headers["X-OpenClaw-Token"] = settings.openclaw_webhook_token
+
+        r_oc = await live_client.post(
+            "/api/v1/wechat/openclaw/webhook",
+            headers=headers,
+            json={
+                "external_msg_id": "oc_msg_zhoushan_final_01",
+                "from_wxid": "wxid_runa_owner_01",
+                "text": zhoushan_prompt,
+            },
+        )
+        assert r_oc.status_code == 200, r_oc.text
+        oc_body = r_oc.json()
+        assert oc_body["task_status"] == "SUCCEEDED"
+        assert oc_body["deep_link_url"] is None
+        reply_text = oc_body["reply_text"]
+
+        # Must contain concrete actionable conclusions for itinerary + both nights
+        assert "亚朵" in reply_text
+        assert "庙子湖" in reply_text
+        assert "12月31日" in reply_text
+        assert "1月1日" in reply_text
+        assert "1月2日" in reply_text
+
+        # Zero hallucinations, zero waiting, zero approval, zero backend redirect
+        for forbidden in (
+            "4000",
+            "预算",
+            "杭州",
+            "2成人",
+            "暂未获取到",
+            "未获取到可核验",
+            "login_platform.py",
+            "审批",
+            "回复「同意」",
+            "规划中",
+            "请稍后",
+            "控制台",
+            "后台",
+            "/runa/?",
+        ):
+            assert forbidden not in reply_text, f"Forbidden phrase {forbidden!r} leaked into reply_text:\n{reply_text}"
+
+        # Also test WeChat companion POST /api/v1/wechat/messages + GET /api/v1/wechat/messages timeline
+        r_wc = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={
+                "sender_id": "wxid_runa_owner_01",
+                "content": zhoushan_prompt,
+            },
+        )
+        assert r_wc.status_code == 201
+        wc_body = r_wc.json()
+        assert wc_body["task_status"] == "SUCCEEDED"
+        assert wc_body["ack_message"] is None
+
+        r_timeline = await live_client.get("/api/v1/wechat/messages")
+        assert r_timeline.status_code == 200
+        msgs = r_timeline.json()
+        msg_types = {m["msg_type"] for m in msgs}
+        assert "PROGRESS_CARD" not in msg_types
+        assert "APPROVAL_CARD" not in msg_types
+        assert "HUMAN_TAKEOVER_CARD" not in msg_types
 
 

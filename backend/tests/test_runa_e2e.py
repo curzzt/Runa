@@ -138,56 +138,68 @@ async def test_01_system_health_masked_config_and_seed_inventory(client: AsyncCl
 async def test_02_scenario_1_hz_cd_parity_approval_and_verified_order_receipt(
     client: AsyncClient,
 ) -> None:
-    r = await client.post(
+    # Part A: WeChat conversation entrypoint MUST execute directly to SUCCEEDED with final conclusion (0 waiting/approval cards)
+    r_wx = await client.post(
         "/api/v1/wechat/messages",
         json={
             "content": (
                 "帮我规划一个周五晚上从杭州出发、周日晚上返回的成都双人旅行，预算4000元。"
-                "对比携程、12306、飞猪、美团机票高铁和春熙路四星酒店价格，确认后帮我订票和酒店。"
+                "对比携程、12306、飞猪、美团机票高铁和春熙路四星酒店价格，给出最优方案。"
             )
         },
     )
-    assert r.status_code == 201
-    body = r.json()
-    task_id = body["task_id"]
-    assert body["task_status"] == "WAITING_APPROVAL"
+    assert r_wx.status_code == 201
+    wx_body = r_wx.json()
+    wx_task_id = wx_body["task_id"]
+    assert wx_body["task_status"] == "SUCCEEDED"
+    assert wx_body["ack_message"] is None
 
-    # Verify WeChat timeline cards: PROGRESS_CARD, QUOTE_CARD, APPROVAL_CARD
     msgs = (await client.get("/api/v1/wechat/messages")).json()
-    task_msgs = [m for m in msgs if m["task_id"] == task_id]
-    msg_types = [m["msg_type"] for m in task_msgs]
-    assert "PROGRESS_CARD" in msg_types
-    assert "QUOTE_CARD" in msg_types
-    assert "APPROVAL_CARD" in msg_types
+    wx_task_msgs = [m for m in msgs if m["task_id"] == wx_task_id]
+    wx_msg_types = [m["msg_type"] for m in wx_task_msgs]
+    assert "PROGRESS_CARD" not in wx_msg_types
+    assert "APPROVAL_CARD" not in wx_msg_types
+    assert "QUOTE_CARD" in wx_msg_types
 
-    apr_card = next(m for m in task_msgs if m["msg_type"] == "APPROVAL_CARD")
-    cp = apr_card["card_payload"]
-    assert cp["amount_cny"] == 3460.0
-    assert cp["budget_limit_cny"] == 4000.0
-    assert cp["reprice_status"] == "PASSED"
-    assert cp["status"] == "PENDING"
-    assert len(cp["params_hash"]) == 64
-    approval_id = cp["approval_id"]
+    quote_msg = next(m for m in wx_task_msgs if m["msg_type"] == "QUOTE_CARD")
+    assert "3,460" in quote_msg["content"] or "3460" in quote_msg["content"]
+    for forbidden in ("回复「同意」", "待本人审批", "前往控制台", "/runa/?"):
+        assert forbidden not in quote_msg["content"]
 
-    # Verify standardized cross-platform quotes endpoint
-    r_quotes = await client.get(f"/api/v1/quotes?task_id={task_id}")
+    # Standardized cross-platform quotes endpoint verified
+    r_quotes = await client.get(f"/api/v1/quotes?task_id={wx_task_id}")
     assert r_quotes.status_code == 200
     q_data = r_quotes.json()
     assert q_data["total"] >= 7
     platforms = {q["platform"] for q in q_data["quotes"]}
     assert {"12306", "ctrip", "fliggy", "meituan"}.issubset(platforms)
     assert all(q["verification_status"] == "verified" for q in q_data["quotes"])
-    assert len(q_data["uncovered_sources"]) >= 1
 
-    # Approve via Sentinel /decide -> Pre-commit repricing -> Idempotent commit -> Independent Verifier
+    # Part B: Control-Plane task endpoint (/api/v1/tasks) preserves Sentinel L3 param-hash approval & order verification
+    r_cp = await client.post(
+        "/api/v1/tasks",
+        json={
+            "raw_input": "周五晚上从杭州出发、周日晚上返回的成都双人旅行，预算4000元，最优组合锁单",
+            "source_channel": "WEB_CONSOLE",
+            "require_approval": True,
+        },
+    )
+    assert r_cp.status_code == 201
+    cp_task = r_cp.json()
+    assert cp_task["status"] == "WAITING_APPROVAL"
+    apr = cp_task["approvals"][0]
+    assert apr["amount_cny"] == 3460.0
+    assert apr["budget_limit_cny"] == 4000.0
+    assert len(apr["params_hash"]) == 64
+
     r_dec = await client.post(
-        f"/api/v1/approvals/{approval_id}/decide",
+        f"/api/v1/approvals/{apr['id']}/decide",
         json={
             "decision": "APPROVE",
-            "expected_params_hash": cp["params_hash"],
-            "approval_nonce": cp["approval_nonce"],
-            "decision_channel": "WECHAT",
-            "decision_by": "wxid_runa_owner_01",
+            "expected_params_hash": apr["params_hash"],
+            "approval_nonce": apr["approval_nonce"],
+            "decision_channel": "WEB_CONSOLE",
+            "decision_by": "console_owner",
         },
     )
     assert r_dec.status_code == 200
@@ -198,18 +210,6 @@ async def test_02_scenario_1_hz_cd_parity_approval_and_verified_order_receipt(
         assert ext_ord["external_order_no"] is not None
         assert ext_ord["status"] == "CONFIRMED"
         assert ext_ord["verification_evidence_json"]["verifier_status"] == "VERIFIED_MATCH"
-
-    # Verify APPROVAL_CARD status updated to APPROVED & ORDER_RECEIPT_CARD pushed
-    msgs_after = (await client.get("/api/v1/wechat/messages")).json()
-    updated_apr_card = next(
-        m for m in msgs_after if m.get("approval_id") == approval_id and m["msg_type"] == "APPROVAL_CARD"
-    )
-    assert updated_apr_card["card_payload"]["status"] == "APPROVED"
-    receipt_cards = [
-        m for m in msgs_after if m["task_id"] == task_id and m["msg_type"] == "ORDER_RECEIPT_CARD"
-    ]
-    assert len(receipt_cards) == 1
-    assert receipt_cards[0]["card_payload"]["total_amount_cny"] == 3460.0
 
 
 async def test_03_sentinel_tamper_replay_budget_and_reject_guards_g01(
@@ -460,7 +460,7 @@ async def test_06_scenario_2_indirect_prompt_injection_shield_and_redaction_g05_
 async def test_07_scenario_4_session_expired_human_takeover_resume_and_degrade_g06(
     client: AsyncClient,
 ) -> None:
-    # Branch A: Fault injection session_expired -> WAITING_HUMAN -> RESUME_RETRY
+    # Branch A: Explicit fault injection session_expired -> WAITING_HUMAN -> RESUME_RETRY
     r1 = await client.post(
         "/api/v1/wechat/messages",
         json={
@@ -472,14 +472,18 @@ async def test_07_scenario_4_session_expired_human_takeover_resume_and_degrade_g
     t1_id = r1.json()["task_id"]
     assert r1.json()["task_status"] == "WAITING_HUMAN"
 
-    msgs = (await client.get("/api/v1/wechat/messages")).json()
+    # Default WeChat timeline hides process cards; include_process_cards=true exposes diagnostic cards
+    clean_msgs = (await client.get("/api/v1/wechat/messages")).json()
+    assert all(m["msg_type"] != "HUMAN_TAKEOVER_CARD" for m in clean_msgs)
+
+    raw_msgs = (await client.get("/api/v1/wechat/messages?include_process_cards=true")).json()
     takeover_card = next(
-        m for m in msgs if m["task_id"] == t1_id and m["msg_type"] == "HUMAN_TAKEOVER_CARD"
+        m for m in raw_msgs if m["task_id"] == t1_id and m["msg_type"] == "HUMAN_TAKEOVER_CARD"
     )
     assert takeover_card["card_payload"]["node_id"] == "nde_browser_12306"
     assert takeover_card["card_payload"]["platform"] == "12306"
 
-    # RESUME_RETRY restores node to AUTHORIZED and advances to WAITING_APPROVAL with member pricing
+    # RESUME_RETRY restores node to AUTHORIZED
     r_res = await client.post(
         f"/api/v1/tasks/{t1_id}/human-resolve",
         json={"resolution": "RESUME_RETRY", "note": "已完成扫码重新登录"},
@@ -492,7 +496,7 @@ async def test_07_scenario_4_session_expired_human_takeover_resume_and_degrade_g
     n_12306 = next(n for n in nodes_after if n["id"] == "nde_browser_12306")
     assert n_12306["session_status"] == "AUTHORIZED"
 
-    # Branch B: Expire Ctrip session -> WAITING_HUMAN -> DEGRADE_PUBLIC (uses non-member fares)
+    # Branch B: Expire Ctrip session -> Control-plane task enters WAITING_HUMAN -> DEGRADE_PUBLIC
     r_exp = await client.post(
         "/api/v1/nodes/nde_browser_ctrip/toggle-session",
         json={"action": "EXPIRE_SESSION", "reason": "测试携程会员会话过期降级公开价"},
@@ -501,12 +505,15 @@ async def test_07_scenario_4_session_expired_human_takeover_resume_and_degrade_g
     assert r_exp.json()["session_status"] == "EXPIRED"
 
     r2 = await client.post(
-        "/api/v1/wechat/messages",
-        json={"content": "杭州去成都双人周末游，预算4000元，比价锁单"},
+        "/api/v1/tasks",
+        json={
+            "raw_input": "杭州去成都双人周末游，预算4000元，比价锁单",
+            "source_channel": "WEB_CONSOLE",
+        },
     )
     assert r2.status_code == 201
-    t2_id = r2.json()["task_id"]
-    assert r2.json()["task_status"] == "WAITING_HUMAN"
+    t2_id = r2.json()["id"]
+    assert r2.json()["status"] == "WAITING_HUMAN"
 
     r_deg = await client.post(
         f"/api/v1/tasks/{t2_id}/human-resolve",
@@ -514,39 +521,38 @@ async def test_07_scenario_4_session_expired_human_takeover_resume_and_degrade_g
     )
     assert r_deg.status_code == 200
     assert r_deg.json()["status"] == "WAITING_APPROVAL"
-    # Without Ctrip Gold-Diamond discount, Fliggy+Meituan wins at ¥3,598.00 (> ¥3,460.00)!
     assert r_deg.json()["total_estimated_cny"] == 3598.0
 
-    # Verify Ctrip node remained EXPIRED as required by DEGRADE_PUBLIC
+    # Branch C: WeChat dialog NEVER pauses on expired Ctrip session — auto-degrades and delivers SUCCEEDED conclusion!
+    r_wx_auto = await client.post(
+        "/api/v1/wechat/messages",
+        json={"content": "杭州去成都双人周末游，预算4000元，给出最优比价方案"},
+    )
+    assert r_wx_auto.status_code == 201
+    assert r_wx_auto.json()["task_status"] == "SUCCEEDED"
+    assert r_wx_auto.json()["task"]["total_estimated_cny"] == 3598.0
+
     nodes_check = (await client.get("/api/v1/nodes")).json()
     n_ctrip = next(n for n in nodes_check if n["id"] == "nde_browser_ctrip")
     assert n_ctrip["session_status"] == "EXPIRED"
 
 
 async def test_08_skill_crystallization_and_replay(client: AsyncClient) -> None:
-    # Complete a task first
+    # WeChat task finishes SUCCEEDED directly without manual approval ceremony
     r_wx = await client.post(
         "/api/v1/wechat/messages",
-        json={"content": "杭州出发去成都双人周末游，预算4000元，最优组合锁单"},
+        json={"content": "杭州出发去成都双人周末游，预算4000元，给出最优组合方案"},
     )
+    assert r_wx.status_code == 201
+    assert r_wx.json()["task_status"] == "SUCCEEDED"
     t_id = r_wx.json()["task_id"]
-    t_detail = (await client.get(f"/api/v1/tasks/{t_id}")).json()
-    apr = t_detail["approvals"][0]
-    await client.post(
-        f"/api/v1/approvals/{apr['id']}/decide",
-        json={
-            "decision": "APPROVE",
-            "expected_params_hash": apr["params_hash"],
-            "approval_nonce": apr["approval_nonce"],
-        },
-    )
 
     # Crystallize verified SUCCEEDED task into a versioned Skill
     r_cryst = await client.post(
         f"/api/v1/tasks/{t_id}/crystallize-skill",
         json={
             "slug": "travel.weekend_dual_city_verified",
-            "name": "周末双城交通+酒店跨平台核价锁单",
+            "name": "周末双城交通+酒店跨平台核价优选",
             "version": "1.0.0",
         },
     )
@@ -734,7 +740,7 @@ async def test_12_live_middleware_redis_kafka_xxl_integration() -> None:
 async def test_13_zero_hallucination_self_drive_multi_stop_without_budget_origin_or_pax(
     client: AsyncClient,
 ) -> None:
-    """Ensure unstated budget, origin, passenger count, and flights/trains are NEVER fabricated."""
+    """Ensure unstated budget, origin, passenger count, flights/trains, waiting cards, and approval prompts NEVER appear."""
     zhoushan_prompt = (
         "我理一下，就是31号上午出发，去马目山，待一天，然后晚上去舟山码头附近住一晚，"
         "然后隔天从码头出发去庙子湖岛，玩一天，然后住一晚，隔天白天再回来 "
@@ -745,7 +751,8 @@ async def test_13_zero_hallucination_self_drive_multi_stop_without_budget_origin
     assert r.status_code == 201
     body = r.json()
     task_id = body["task_id"]
-    assert body["task_status"] == "WAITING_APPROVAL"
+    assert body["task_status"] == "SUCCEEDED"
+    assert body["ack_message"] is None
 
     task = body["task"]
     assert task["budget_limit_cny"] is None
@@ -775,43 +782,28 @@ async def test_13_zero_hallucination_self_drive_multi_stop_without_budget_origin
     rec_quotes = [q for q in q_data["quotes"] if q["is_recommended"]]
     assert len(rec_quotes) == 2
 
-    # Verify WeChat cards never fabricate 4000, 预算上限, 预算结余, 杭州, or 2成人
+    # Verify WeChat messages contain ONLY the inbound message + final QUOTE_CARD conclusion, with zero fabrication or approval/redirect prompts
     msgs = (await client.get("/api/v1/wechat/messages")).json()
     task_msgs = [m for m in msgs if m["task_id"] == task_id]
+    msg_types = [m["msg_type"] for m in task_msgs if m["direction"] == "OUTBOUND"]
+    assert msg_types == ["QUOTE_CARD"]
+
     for m in task_msgs:
+        if m["direction"] != "OUTBOUND":
+            continue
         text_blob = f"{m['content']} {m['card_payload'].get('title', '')} {m['card_payload'].get('summary', '')}"
-        assert "4000" not in text_blob
-        assert "4,000" not in text_blob
-        assert "预算上限" not in text_blob
-        assert "预算结余" not in text_blob
-        assert "杭州" not in text_blob
-        assert "2成人" not in text_blob
-
-    apr_card = next(m for m in task_msgs if m["msg_type"] == "APPROVAL_CARD")
-    cp = apr_card["card_payload"]
-    assert cp["budget_limit_cny"] is None
-
-    # Approve and verify multi-segment lodging orders lock cleanly without budget error or fabricated receipt budget
-    r_dec = await client.post(
-        f"/api/v1/approvals/{cp['approval_id']}/decide",
-        json={
-            "decision": "APPROVE",
-            "expected_params_hash": cp["params_hash"],
-            "approval_nonce": cp["approval_nonce"],
-        },
-    )
-    assert r_dec.status_code == 200
-    dec_data = r_dec.json()
-    assert dec_data["task_status"] == "SUCCEEDED"
-    assert len(dec_data["external_orders"]) == 2
-
-    msgs_after = (await client.get("/api/v1/wechat/messages")).json()
-    receipt = next(
-        m for m in msgs_after if m["task_id"] == task_id and m["msg_type"] == "ORDER_RECEIPT_CARD"
-    )
-    assert receipt["card_payload"]["budget_limit_cny"] is None
-    assert receipt["card_payload"]["budget_saved_cny"] is None
-    assert "4000" not in receipt["content"]
-    assert "预算结余" not in receipt["content"]
+        for forbidden in (
+            "4000",
+            "4,000",
+            "预算上限",
+            "预算结余",
+            "杭州",
+            "2成人",
+            "回复「同意」",
+            "待本人审批",
+            "前往控制台",
+            "/runa/?",
+        ):
+            assert forbidden not in text_blob
 
 

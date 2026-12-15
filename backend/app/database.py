@@ -507,18 +507,17 @@ def seed_initial_data(db: Session) -> None:
                 sender_id="runa_agent_os",
                 msg_type="TEXT",
                 content=(
-                    "你好！我是 Runa 个人通用执行 AI Agent 助手。已连接 12306、携程金钻、飞猪 F3、"
-                    "美团黑金隔离授权会话与 Sentinel 执行边界护盾。\n"
-                    "您可以直接发送自然语言目标：\n"
-                    "1. 跨平台双人游规划、同规格比价与审批锁单（如：杭州去成都周末双人游，预算4000元）\n"
-                    "2. 外部攻略网页实时采集与防间接 Prompt Injection 安全扫描\n"
-                    "3. XXL-Job 定时低价机票/高铁余票巡检提醒"
+                    "你好！我是 Runa 个人执行智能体助手，已接入 DeepSeek 大模型与铁路 12306、携程、飞猪、美团、亚朵跨站实时查询能力。\n"
+                    "在微信对话中发送任何需求，我都会一步为您直接返回完整可落地的最终结论（无需跳转网页或人工审批）：\n"
+                    "1. 自驾/跨城行程规划、分段酒店民宿优选与实时车次比价\n"
+                    "2. 外部攻略网页安全抓取与隐藏恶意指令净化摘要\n"
+                    "3. 低价机票与高铁余票自动盯盘提醒"
                 ),
                 structured_card_json={
                     "welcome": True,
-                    "version": "1.0.0",
-                    "connected_platforms": ["12306", "ctrip", "fliggy", "meituan"],
-                    "sentinel_mode": "STRICT_PARAM_HASH_BOUND",
+                    "version": "1.1.0",
+                    "connected_platforms": ["12306", "ctrip", "fliggy", "meituan", "atour"],
+                    "delivery_mode": "DIRECT_FINAL_CONCLUSION",
                 },
                 created_at=ts,
             )
