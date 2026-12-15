@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, runaApi, setAuthToken } from './api/client'
+import { ArtifactViewerModal } from './components/muse/ArtifactViewerModal'
 import { MuseActivityPopover } from './components/muse/MuseActivityPopover'
 import { MuseAvatar } from './components/muse/MuseAvatar'
 import { MuseChatView } from './components/muse/MuseChatView'
@@ -33,6 +34,9 @@ import type {
   GatewayMode,
   InjectionScanResult,
   MemorySnapshot,
+  MuseArtifact,
+  MuseBriefingResult,
+  MuseIdeaItem,
   MuseRoom,
   MuseSoulConfig,
   PlatformKey,
@@ -70,7 +74,7 @@ const DEFAULT_SOUL: MuseSoulConfig = {
   persona: 'marlo',
   tone: 'warm',
   proactivity: 'balanced',
-  bio: '你的个人通用 AI 搭档：帮你真实跨平台比价、安排行程、后台低价盯盘，并在关键操作前向你确认。',
+  bio: '你的个人通用 AI 搭档：帮你真实跨平台比价、联网深度调研、编写沙箱脚本、生成交互成果，并在关键操作前向你确认。',
 }
 
 function loadSavedSoul(): MuseSoulConfig {
@@ -135,6 +139,12 @@ export function App() {
   const [boundSlots, setBoundSlots] = useState<WeChatChannelSlot[]>([])
   const [memory, setMemory] = useState<MemorySnapshot | null>(null)
   const [memoryBusy, setMemoryBusy] = useState(false)
+  const [artifacts, setArtifacts] = useState<MuseArtifact[]>([])
+  const [viewingArtifact, setViewingArtifact] = useState<MuseArtifact | null>(null)
+  const [artifactLoading, setArtifactLoading] = useState(false)
+  const [museIdeas, setMuseIdeas] = useState<MuseIdeaItem[]>([])
+  const [latestBriefing, setLatestBriefing] = useState<MuseBriefingResult | null>(null)
+  const [briefingBusy, setBriefingBusy] = useState(false)
   const [health, setHealth] = useState<SystemHealth | null>(null)
   const [config, setConfig] = useState<SystemConfig | null>(null)
   const [pairing, setPairing] = useState<WeChatPairingStatus | null>(null)
@@ -204,7 +214,15 @@ export function App() {
       } catch {
         // ignore storage errors
       }
-      pushToast(`已更新 ${next.agentName} 的形象与 SOUL.md 设定`)
+      void runaApi
+        .updateAccountSoul(next)
+        .then((saved) => {
+          setSoul(saved)
+          pushToast(`已将 ${saved.agentName} 的 SOUL.md 设定持久同步至云端`)
+        })
+        .catch(() => {
+          pushToast(`已更新 ${next.agentName} 的本地 SOUL.md 设定`)
+        })
     },
     [pushToast],
   )
@@ -269,12 +287,18 @@ export function App() {
       try {
         const meRes = await runaApi.getMyAccount()
         setActiveAccount(meRes.account)
+        if (meRes.account?.soul) {
+          setSoul({ ...DEFAULT_SOUL, ...meRes.account.soul })
+        }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthToken(null)
           try {
             const fallbackMe = await runaApi.getMyAccount()
             setActiveAccount(fallbackMe.account)
+            if (fallbackMe.account?.soul) {
+              setSoul({ ...DEFAULT_SOUL, ...fallbackMe.account.soul })
+            }
           } catch {
             // ignore
           }
@@ -294,6 +318,8 @@ export function App() {
         runaApi.listAuditLogs(),
         runaApi.getWeChatMemory(),
         runaApi.listWeChatSlots(true).catch(() => runaApi.listWeChatSlots(false)),
+        runaApi.listArtifacts(),
+        runaApi.listMuseIdeas(),
       ])
 
       if (results[0].status === 'fulfilled') setHealth(results[0].value)
@@ -325,11 +351,59 @@ export function App() {
       if (results[9].status === 'fulfilled') setAuditLogs(results[9].value)
       if (results[10].status === 'fulfilled') setMemory(results[10].value)
       if (results[11].status === 'fulfilled') setBoundSlots(results[11].value)
+      if (results[12].status === 'fulfilled') setArtifacts(results[12].value)
+      if (results[13].status === 'fulfilled') setMuseIdeas(results[13].value)
 
       await fetchTaskAndQuotes(activeId ?? null)
     },
     [fetchTaskAndQuotes],
   )
+
+  const handleOpenArtifact = useCallback(
+    async (artifactId: string) => {
+      setArtifactLoading(true)
+      const stub = artifacts.find((a) => a.id === artifactId) || null
+      if (stub) setViewingArtifact(stub)
+      try {
+        const full = await runaApi.getArtifact(artifactId)
+        setViewingArtifact(full)
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '加载成果失败', 'error')
+      } finally {
+        setArtifactLoading(false)
+      }
+    },
+    [artifacts, pushToast],
+  )
+
+  const handleDeleteArtifact = useCallback(
+    async (artifactId: string) => {
+      try {
+        await runaApi.deleteArtifact(artifactId)
+        setArtifacts((prev) => prev.filter((a) => a.id !== artifactId))
+        setViewingArtifact((cur) => (cur?.id === artifactId ? null : cur))
+        pushToast('已从成果库移除该成果')
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '删除成果失败', 'error')
+      }
+    },
+    [pushToast],
+  )
+
+  const handleGenerateBriefing = useCallback(async () => {
+    setBriefingBusy(true)
+    try {
+      const res = await runaApi.generateFeedBriefing()
+      setLatestBriefing(res)
+      const list = await runaApi.listArtifacts().catch(() => null)
+      if (list) setArtifacts(list)
+      pushToast('已为你生成今日个人简报并归档至成果库')
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '生成简报失败', 'error')
+    } finally {
+      setBriefingBusy(false)
+    }
+  }, [pushToast])
 
   const handleAccountChanged = useCallback(
     async (nextAccount: AccountProfile) => {
@@ -902,7 +976,7 @@ export function App() {
         boundSlots={boundSlots}
         activeAccount={activeAccount}
         goalsCount={tasks.length}
-        libraryCount={quotesBundle.quotes.length + skills.length + monitors.length}
+        libraryCount={artifacts.length + quotesBundle.quotes.length + skills.length + monitors.length}
         pendingApprovalsCount={pendingApprovals.length}
         feedCount={liveEvents.length}
         wechatConnected={wechatConnected}
@@ -1024,6 +1098,7 @@ export function App() {
               setActiveRoom('goals')
             }}
             onOpenLibrary={() => setActiveRoom('library')}
+            onOpenArtifact={handleOpenArtifact}
           />
         ) : (
           <MuseRoomsView
@@ -1032,6 +1107,10 @@ export function App() {
             selectedTaskId={selectedTaskId}
             taskDetail={selectedTaskDetail}
             quotesBundle={quotesBundle}
+            artifacts={artifacts}
+            museIdeas={museIdeas}
+            latestBriefing={latestBriefing}
+            briefingBusy={briefingBusy}
             approvals={approvals}
             nodes={nodes}
             platformOverrides={platformSessionOverrides}
@@ -1052,6 +1131,9 @@ export function App() {
             onCancelTask={handleCancelTask}
             onCreateDrillTask={handleCreateDrillTask}
             onRefreshQuotes={handleRefreshQuotes}
+            onOpenArtifact={handleOpenArtifact}
+            onDeleteArtifact={handleDeleteArtifact}
+            onGenerateBriefing={handleGenerateBriefing}
             onReplaySkill={handleReplaySkill}
             onTriggerMonitor={handleTriggerMonitor}
             onToggleMonitorStatus={handleToggleMonitorStatus}
@@ -1152,6 +1234,13 @@ export function App() {
           setGatewayModalOpen(true)
         }}
         onClose={() => setAccountModalOpen(false)}
+      />
+
+      <ArtifactViewerModal
+        artifact={viewingArtifact}
+        loading={artifactLoading}
+        onDelete={handleDeleteArtifact}
+        onClose={() => setViewingArtifact(null)}
       />
 
       {toasts.length > 0 && (

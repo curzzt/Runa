@@ -1164,6 +1164,219 @@ async def test_multi_openclaw_slots_and_wecom_member_auto_isolation(
     assert r_del_work.json()["deleted"] is True
 
 
+async def test_muse_autonomous_react_tool_calling_python_sandbox_artifact_and_memory(
+    live_client: AsyncClient,
+) -> None:
+    """Muse ReAct loop executes Python sandbox + Artifact creation + Memory save autonomously with strict Sentinel guards."""
+    from app.core.muse_tools import ToolExecContext, tool_run_python_sandbox
+    from app.database import db_manager
+
+    # 1. Sentinel Python Sandbox blocks dangerous imports/commands
+    with db_manager.SessionLocal() as db:
+        ctx = ToolExecContext(
+            db=db,
+            account_id="acc_owner_default",
+            conversation_id="conv_wechat_primary",
+            sender_id="wxid_runa_owner_01",
+        )
+        blocked = await tool_run_python_sandbox(ctx, "import subprocess; subprocess.run(['id'])")
+        assert blocked["ok"] is False and blocked.get("blocked") is True
+        ok_calc = await tool_run_python_sandbox(ctx, "print(round(500000 * 0.031 / 12, 2))")
+        assert ok_calc["ok"] is True and "1291.67" in ok_calc["stdout"]
+
+    # 2. Multi-step ReAct loop: Round 1 calls 3 tools (Python + Artifact + Memory), Round 2 returns final synthesis
+    old_mode = runtime_config.planner_mode
+    old_key = runtime_config.llm_api_key
+    runtime_config.update({"planner_mode": "openai_compatible", "llm_api_key": "sk-test-muse-react"})
+    round_counter = {"n": 0}
+    captured_tool_msgs: list[dict[str, Any]] = []
+
+    class _MockResp:
+        def __init__(self, body: dict[str, Any]):
+            self._body = body
+            self.status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _MockClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "_MockClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> _MockResp:
+            round_counter["n"] += 1
+            msgs = (kwargs.get("json") or {}).get("messages") or []
+            if round_counter["n"] == 1:
+                return _MockResp(
+                    {
+                        "model": "deepseek-flash",
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_py_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "run_python_sandbox",
+                                                "arguments": '{"code": "r=0.031/12; n=360; p=500000; m=p*r*(1+r)**n/((1+r)**n-1); print(f\\"monthly={m:.2f}\\")"}',
+                                            },
+                                        },
+                                        {
+                                            "id": "call_art_2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "create_artifact",
+                                                "arguments": '{"title": "50万房贷交互测算看板", "artifact_type": "HTML_APP", "summary": "含等额本息精确月供对比", "content": "<!doctype html><html><body><h1>50万房贷测算</h1></body></html>"}',
+                                            },
+                                        },
+                                        {
+                                            "id": "call_mem_3",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "memory_save",
+                                                "arguments": '{"content": "关注30年期低利率房贷方案", "category": "PREFERENCE"}',
+                                            },
+                                        },
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                )
+            for m in msgs:
+                if m.get("role") == "tool":
+                    captured_tool_msgs.append(m)
+            return _MockResp(
+                {
+                    "model": "deepseek-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "## 房贷测算结论\n\n已通过 Python 沙箱算出精确月供，并生成交互看板存至成果库。",
+                            }
+                        }
+                    ],
+                }
+            )
+
+    try:
+        with patch("app.core.planner.httpx.AsyncClient", _MockClient):
+            r_msg = await live_client.post(
+                "/api/v1/wechat/messages",
+                json={"content": "用 Python 沙箱算一下 50 万房贷 30 年 3.1% 月供，并做一个 HTML 测算看板"},
+            )
+            assert r_msg.status_code == 201, r_msg.text
+            body = r_msg.json()
+            assert round_counter["n"] == 2
+            assert len(captured_tool_msgs) == 3
+            assert any("monthly=2135.08" in str(m.get("content")) for m in captured_tool_msgs)
+
+            out_msg = body["outbound_messages"][-1]
+            card = out_msg["structured_card_json"]
+            assert len(card.get("tool_traces") or []) == 3
+            assert len(card.get("artifacts") or []) == 1
+            art_id = card["artifacts"][0]["id"]
+
+            # Verify Artifact REST listing, preview CSP header, and cross-account isolation
+            r_arts = await live_client.get("/api/v1/muse/artifacts")
+            assert r_arts.status_code == 200
+            assert any(a["id"] == art_id for a in r_arts.json())
+
+            r_prev = await live_client.get(f"/api/v1/muse/artifacts/{art_id}/preview")
+            assert r_prev.status_code == 200
+            assert "50万房贷测算" in r_prev.text
+            assert "Content-Security-Policy" in r_prev.headers
+
+            # Another member account cannot read owner's artifact
+            r_reg = await live_client.post(
+                "/api/v1/accounts/register",
+                json={"username": "bob_iso", "password": "bob_password_123", "display_name": "Bob"},
+            )
+            assert r_reg.status_code == 201
+            bob_headers = {"Authorization": f"Bearer {r_reg.json()['access_token']}"}
+            r_forbid = await live_client.get(f"/api/v1/muse/artifacts/{art_id}", headers=bob_headers)
+            assert r_forbid.status_code == 403
+
+            # Verify memory_save persisted into MEMORY.md
+            r_mem = await live_client.get("/api/v1/wechat/memory")
+            assert any("房贷" in p["content"] for p in r_mem.json()["preferences"])
+    finally:
+        runtime_config.update({"planner_mode": old_mode, "llm_api_key": old_key})
+
+
+async def test_muse_soul_persistence_ideas_feed_briefing_and_ssrf_guard(
+    live_client: AsyncClient,
+) -> None:
+    """SOUL.md persists in DB, Ideas/Briefing/Tools APIs work cleanly, and SSRF guard blocks private URLs."""
+    from app.core.muse_tools import ToolExecContext, tool_fetch_webpage
+    from app.database import db_manager
+
+    # 1. Persist SOUL.md via PUT /api/v1/accounts/soul
+    r_put = await live_client.put(
+        "/api/v1/accounts/soul",
+        json={
+            "agentName": "Veda",
+            "persona": "nova",
+            "tone": "executive",
+            "proactivity": "high",
+            "bio": "我的私人商旅与研究幕僚",
+        },
+    )
+    assert r_put.status_code == 200
+    assert r_put.json()["agentName"] == "Veda"
+    assert r_put.json()["persona"] == "nova"
+
+    r_me = await live_client.get("/api/v1/accounts/me")
+    assert r_me.json()["account"]["soul"]["agentName"] == "Veda"
+
+    # 2. List all 10 Muse autonomous tools
+    r_tools = await live_client.get("/api/v1/muse/tools")
+    assert r_tools.status_code == 200
+    tool_names = {t["name"] for t in r_tools.json()}
+    assert {"web_search", "fetch_webpage", "run_python_sandbox", "create_artifact", "memory_save"}.issubset(tool_names)
+
+    # 3. Dynamic Ideas & Feed Editorial Briefing
+    r_ideas = await live_client.get("/api/v1/muse/ideas")
+    assert r_ideas.status_code == 200 and len(r_ideas.json()) >= 4
+
+    with patch(
+        "app.api.v1.muse.probe_destination_weather",
+        new=AsyncMock(return_value={"summary": "杭州实时天气：晴，14°C"}),
+    ):
+        r_brief = await live_client.post("/api/v1/muse/feed/briefing")
+        assert r_brief.status_code == 200, r_brief.text
+        brief_body = r_brief.json()
+        assert "Veda" in brief_body["headline"]
+        assert brief_body["artifact"]["id"].startswith("art_")
+
+    # 4. SSRF guard blocks loopback & cloud metadata IPs
+    with db_manager.SessionLocal() as db:
+        ctx = ToolExecContext(
+            db=db,
+            account_id="acc_owner_default",
+            conversation_id="conv_wechat_primary",
+            sender_id="wxid_runa_owner_01",
+        )
+        r_ssrf1 = await tool_fetch_webpage(ctx, "http://127.0.0.1:8000/api/v1/system/config")
+        assert r_ssrf1["ok"] is False and r_ssrf1.get("blocked") is True
+        r_ssrf2 = await tool_fetch_webpage(ctx, "http://169.254.169.254/latest/meta-data/")
+        assert r_ssrf2["ok"] is False and r_ssrf2.get("blocked") is True
+
+
+
 
 
 

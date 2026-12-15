@@ -13,7 +13,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Approval,
   ChatMessage,
+  MuseArtifact,
   MuseSoulConfig,
+  MuseToolTrace,
   PriceQuote,
   TaskDetail,
   TaskSummary,
@@ -48,6 +50,7 @@ interface MuseChatViewProps {
   ) => Promise<void>
   onInspectTaskInGoals: (taskId: string) => void
   onOpenLibrary: () => void
+  onOpenArtifact: (artifactId: string) => Promise<void>
 }
 
 const REACTIONS = ['👍', '❤️', '✨', '🙏']
@@ -60,28 +63,28 @@ const WELCOME_STARTERS: Array<{
   emoji: string
 }> = [
   {
+    emoji: '🔍',
+    title: '联网深度调研 + 交互对比看板',
+    desc: '实时联网搜索最新资料并生成可交互 HTML 对比报告，自动归档至成果库',
+    prompt: '帮我实时联网调研 2026 年主流个人 AI 智能体（Meta Muse、OpenAI Dots、Gemini Agent）的核心差异，附真实来源链接，并生成一份精美的交互式 HTML 对比看板存到成果库。',
+  },
+  {
+    emoji: '🐍',
+    title: 'Python 沙箱精确测算 + 计算器小应用',
+    desc: '隔离沙箱零误差精算 50 万房贷 30 年方案，并生成可拖滑块的交互仪表盘',
+    prompt: '用 Python 沙箱帮我精确计算 50 万元房贷、30 年、年利率 3.1% 下等额本息与等额本金的月供、总利息和前 5 年还款对比，并生成一个可调金额与利率的交互式 HTML 测算看板。',
+  },
+  {
     emoji: '🚄',
-    title: '杭州 → 成都周末双人游比价',
+    title: '杭州 → 成都周末双人游全网比价',
     desc: '自动核验 12306、携程、飞猪与亚朵真实价差，给出省流优选方案',
     scenario: 'travel',
   },
   {
-    emoji: '🏝️',
-    title: '跨年舟山 + 东极岛自驾与海景民宿',
-    desc: '按日期自动规划上岛船票、亚朵住宿与避坑清单，零编造直接可用',
-    scenario: 'self_drive',
-  },
-  {
     emoji: '📉',
     title: '杭州飞成都 < ¥650 自动低价盯盘',
-    desc: '开启后台定时巡检，价格触发阈值后主动推送微信提醒',
+    desc: '开启后台 7×24 定时巡检，价格触发阈值后主动推送微信提醒',
     scenario: 'monitor',
-  },
-  {
-    emoji: '🛡️',
-    title: '外部攻略网页净读与恶意指令拦截',
-    desc: '安全净读网页内容，Sentinel 自动剥离隐藏 Prompt Injection',
-    scenario: 'injection',
   },
 ]
 
@@ -101,6 +104,7 @@ export function MuseChatView({
   onDecideApproval,
   onInspectTaskInGoals,
   onOpenLibrary,
+  onOpenArtifact,
 }: MuseChatViewProps) {
   const [draft, setDraft] = useState('')
   const [expandedTaskSteps, setExpandedTaskSteps] = useState<Record<string, boolean>>({})
@@ -304,7 +308,77 @@ export function MuseChatView({
                     <div style={{ whiteSpace: 'pre-wrap' }}>{cleanText}</div>
                   ) : (
                     <>
+                      {/* Autonomous Tool-Call Trace Chips (Muse Progressive Transparency) */}
+                      {Array.isArray(msg.structured_card_json?.tool_traces) &&
+                        (msg.structured_card_json?.tool_traces as MuseToolTrace[]).length > 0 && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: 6,
+                              marginBottom: 10,
+                            }}
+                          >
+                            {(msg.structured_card_json.tool_traces as MuseToolTrace[]).map(
+                              (tr, tIdx) => (
+                                <span
+                                  key={`${msg.id}-tr-${tIdx}`}
+                                  className="muse-connector-pill"
+                                  style={{
+                                    fontSize: 11.5,
+                                    background: tr.ok ? 'var(--muse-sage-soft)' : 'var(--muse-rose-soft)',
+                                    color: tr.ok ? 'var(--muse-sage)' : 'var(--muse-rose)',
+                                    borderColor: 'transparent',
+                                  }}
+                                  title={tr.summary}
+                                >
+                                  <span>{tr.icon}</span>
+                                  <span>{tr.summary}</span>
+                                  {tr.duration_ms != null && (
+                                    <span className="mono-tabular" style={{ opacity: 0.75 }}>
+                                      {tr.duration_ms}ms
+                                    </span>
+                                  )}
+                                </span>
+                              ),
+                            )}
+                          </div>
+                        )}
+
                       <MarkdownProse text={cleanText} />
+
+                      {/* Inline Muse Interactive Artifact / Space Cards */}
+                      {Array.isArray(msg.structured_card_json?.artifacts) &&
+                        (msg.structured_card_json?.artifacts as MuseArtifact[]).map((art) => (
+                          <div key={art.id} className="muse-inline-artifact">
+                            <div className="muse-inline-artifact-header">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span className="muse-nav-badge is-sage">
+                                  {art.artifact_type === 'HTML_APP'
+                                    ? '✨ 交互应用 · Space'
+                                    : art.artifact_type === 'CSV_TABLE'
+                                      ? '📊 数据表格'
+                                      : '📄 深度成果'}
+                                </span>
+                                <strong style={{ fontSize: 13.5, color: 'var(--muse-ink)' }}>
+                                  {art.title}
+                                </strong>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => void onOpenArtifact(art.id)}
+                              >
+                                打开交互预览 →
+                              </button>
+                            </div>
+                            {art.summary && (
+                              <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)', lineHeight: 1.5 }}>
+                                {art.summary}
+                              </div>
+                            )}
+                          </div>
+                        ))}
 
                       {/* Inline Muse Artifact Preview Card when quotes exist */}
                       {taskQuotes.length > 0 && msg.msg_type === 'QUOTE_CARD' && (

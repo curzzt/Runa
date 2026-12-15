@@ -454,6 +454,7 @@ export interface AccountProfile {
   role: 'OWNER' | 'MEMBER' | string
   is_active: boolean
   default_conversation_id: string
+  soul?: MuseSoulConfig
   bindings_count: number
   bindings: WeChatChannelSlot[]
   created_at: string
@@ -526,5 +527,49 @@ export interface SideChatThread {
   emoji: string
   createdAt: string
 }
+
+export interface MuseToolTrace {
+  tool: string
+  label: string
+  icon: string
+  summary: string
+  ok: boolean
+  duration_ms?: number
+}
+
+export interface MuseArtifact {
+  id: string
+  account_id: string
+  task_id?: string | null
+  conversation_id?: string | null
+  artifact_type: 'HTML_APP' | 'MARKDOWN_DOC' | 'CSV_TABLE' | 'JSON_DATA' | string
+  title: string
+  summary: string
+  mime_type: string
+  preview_url: string
+  content?: string
+  metadata?: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface MuseIdeaItem {
+  id: string
+  tag: string
+  emoji?: string
+  title: string
+  desc: string
+  prompt?: string
+  scenario?: 'travel' | 'injection' | 'monitor' | 'self_drive'
+}
+
+export interface MuseBriefingResult {
+  generated_at: string
+  headline: string
+  weather_summary: string
+  content: string
+  artifact: MuseArtifact
+}
+
 
 

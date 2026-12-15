@@ -599,15 +599,24 @@ async def _execute_general_assistant_pipeline(
         }
         db.flush()
 
-    llm_res = await generate_assistant_reply(
-        task.raw_input,
-        on_delta=on_stream_delta,
+    from app.core.muse_agent import run_muse_agent_loop
+
+    llm_res = await run_muse_agent_loop(
+        db,
+        raw_input=task.raw_input,
+        account_id=task.account_id or "acc_owner_default",
+        conversation_id=conversation_id,
+        sender_id=task.sender_id or "wxid_runa_owner_01",
+        task=task,
         conversation_history=conversation_history,
         preferences_prompt=preferences_prompt,
+        on_delta=on_stream_delta,
     )
     reply_text = _scrub_wechat_conclusion_text(
         llm_res["reply"], allow_budget=(task.budget_limit_cny is not None)
     )
+    tool_traces = list(llm_res.get("tool_traces") or [])
+    created_artifacts = list(llm_res.get("artifacts") or [])
 
     if stp_llm:
         stp_llm.status = "SUCCEEDED"
@@ -618,6 +627,8 @@ async def _execute_general_assistant_pipeline(
             "model": llm_res["model"],
             "reply_length": len(reply_text),
             "history_messages_used": llm_res.get("history_messages_used", 0),
+            "tools_executed": [t["tool"] for t in tool_traces],
+            "artifacts_created": [a["id"] for a in created_artifacts],
         }
         await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_llm))
 
@@ -628,7 +639,11 @@ async def _execute_general_assistant_pipeline(
         stp_ver.started_at = now_cst()
         stp_ver.finished_at = now_cst()
         stp_ver.duration_ms = 6
-        stp_ver.output_payload = {"clean_extract_ready": True, "derived_write_calls": 0}
+        stp_ver.output_payload = {
+            "clean_extract_ready": True,
+            "tools_audited": len(tool_traces),
+            "artifacts_count": len(created_artifacts),
+        }
         await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_ver))
 
     record_audit_log(
@@ -641,8 +656,9 @@ async def _execute_general_assistant_pipeline(
         target_resource=f"llm://{llm_res['model']}",
         payload={
             "summary": (
-                f"已完成大模型多轮上下文推理应答（模型：{llm_res['model']}，"
-                f"参考前 {llm_res.get('history_messages_used', 0)} 条对话），零外部写操作副作用"
+                f"已完成 Muse 多步自主推理与工具执行（模型：{llm_res['model']}，"
+                f"调用工具 {len(tool_traces)} 次，生成成果 {len(created_artifacts)} 份，"
+                f"参考前 {llm_res.get('history_messages_used', 0)} 条对话）"
             )
         },
     )
@@ -654,6 +670,8 @@ async def _execute_general_assistant_pipeline(
         "model": llm_res["model"],
         "provider": llm_res["provider"],
         "history_messages_used": llm_res.get("history_messages_used", 0),
+        "tool_traces": tool_traces,
+        "artifacts": created_artifacts,
     }
     transition_task_atomic(db, task, "SUCCEEDED")
     await ws_hub.broadcast(
@@ -670,9 +688,12 @@ async def _execute_general_assistant_pipeline(
                 "task_id": task.id,
                 "model": llm_res["model"],
                 "direct_conclusion": True,
+                "tool_traces": tool_traces,
+                "artifacts": created_artifacts,
             },
             task_id=task.id,
             conversation_id=conversation_id,
+            account_id=task.account_id or "acc_owner_default",
         )
         msgs.append(reply_msg)
 

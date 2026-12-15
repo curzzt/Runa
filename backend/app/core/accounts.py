@@ -175,6 +175,21 @@ def serialize_binding(b: WeChatChannelBinding, *, account_name: str | None = Non
     }
 
 
+DEFAULT_SOUL_CONFIG: dict[str, Any] = {
+    "agentName": "Runa",
+    "persona": "marlo",
+    "tone": "warm",
+    "proactivity": "balanced",
+    "bio": "你的个人通用 AI 搭档：帮你真实跨平台比价、联网深度调研、编写沙箱脚本、生成交互成果，并在关键操作前向你确认。",
+}
+
+
+def resolve_account_soul(acc: Account | None) -> dict[str, Any]:
+    raw = dict(getattr(acc, "soul_json", None) or {}) if acc is not None else {}
+    merged = {**DEFAULT_SOUL_CONFIG, **{k: v for k, v in raw.items() if v is not None}}
+    return merged
+
+
 def serialize_account(
     acc: Account,
     *,
@@ -187,6 +202,7 @@ def serialize_account(
         "role": acc.role,
         "is_active": acc.is_active,
         "default_conversation_id": acc.default_conversation_id,
+        "soul": resolve_account_soul(acc),
         "bindings_count": len(bindings) if bindings is not None else 0,
         "bindings": [
             serialize_binding(b, account_name=acc.display_name)

@@ -6,6 +6,7 @@ from app.api.v1 import (
     accounts,
     approvals,
     monitors,
+    muse,
     nodes,
     quotes,
     security,
@@ -17,6 +18,7 @@ from app.api.v1 import (
 
 api_v1_router = APIRouter(prefix="/api/v1")
 api_v1_router.include_router(accounts.router)
+api_v1_router.include_router(muse.router)
 api_v1_router.include_router(system.router)
 api_v1_router.include_router(wechat.router)
 api_v1_router.include_router(tasks.router)

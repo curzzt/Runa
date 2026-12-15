@@ -9,6 +9,10 @@ import type {
   InjectionScanResult,
   MemorySnapshot,
   MonitorTriggerResult,
+  MuseArtifact,
+  MuseBriefingResult,
+  MuseIdeaItem,
+  MuseSoulConfig,
   PriceQuote,
   QuoteComparisonGroup,
   QuotesBundle,
@@ -867,6 +871,44 @@ export const runaApi = {
     const qs = params.toString()
     return requestJson(`/api/v1/wechat/memory${qs ? `?${qs}` : ''}`, {
       method: 'DELETE',
+    })
+  },
+
+  // --- Muse SOUL.md, Artifacts / Spaces, Ideas & Feed ---
+  async updateAccountSoul(soul: Partial<MuseSoulConfig>): Promise<MuseSoulConfig> {
+    return requestJson<MuseSoulConfig>('/api/v1/accounts/soul', {
+      method: 'PUT',
+      body: JSON.stringify(soul),
+    })
+  },
+
+  async listArtifacts(artifactType?: string): Promise<MuseArtifact[]> {
+    const qs = artifactType ? `?artifact_type=${encodeURIComponent(artifactType)}` : ''
+    const raw = await requestJson<unknown>(`/api/v1/muse/artifacts${qs}`)
+    return unwrapList<MuseArtifact>(raw, ['artifacts', 'items'])
+  },
+
+  async getArtifact(artifactId: string): Promise<MuseArtifact> {
+    return requestJson<MuseArtifact>(
+      `/api/v1/muse/artifacts/${encodeURIComponent(artifactId)}`,
+    )
+  },
+
+  async deleteArtifact(artifactId: string): Promise<{ deleted: boolean; artifact_id: string }> {
+    return requestJson<{ deleted: boolean; artifact_id: string }>(
+      `/api/v1/muse/artifacts/${encodeURIComponent(artifactId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async listMuseIdeas(): Promise<MuseIdeaItem[]> {
+    const raw = await requestJson<unknown>('/api/v1/muse/ideas')
+    return unwrapList<MuseIdeaItem>(raw, ['ideas', 'items'])
+  },
+
+  async generateFeedBriefing(): Promise<MuseBriefingResult> {
+    return requestJson<MuseBriefingResult>('/api/v1/muse/feed/briefing', {
+      method: 'POST',
     })
   },
 }

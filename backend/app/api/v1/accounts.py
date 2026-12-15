@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ from app.core.accounts import (
     get_current_account,
     hash_password,
     issue_session_token,
+    resolve_account_soul,
     serialize_account,
     serialize_binding,
     verify_password,
@@ -34,6 +36,14 @@ from app.utils import new_id, now_cst
 router = APIRouter(prefix="/accounts", tags=["Multi-Account & Identity"])
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9_\-\u4e00-\u9fff]{2,40}$")
+
+
+class AccountSoulUpdateRequest(BaseModel):
+    agentName: str | None = Field(default=None, min_length=1, max_length=40)
+    persona: str | None = Field(default=None, max_length=24)
+    tone: str | None = Field(default=None, max_length=24)
+    proactivity: str | None = Field(default=None, max_length=24)
+    bio: str | None = Field(default=None, max_length=600)
 
 
 def _account_bindings(db: Session, account_id: str) -> list[WeChatChannelBinding]:
@@ -63,6 +73,38 @@ async def get_my_account(
         "memory": mem,
         "browser_profiles": playwright_availability(account_id=current.id),
     }
+
+
+@router.get("/soul")
+async def get_account_soul(
+    current: Account = Depends(get_current_account),
+) -> dict[str, Any]:
+    """Return the persisted Muse SOUL.md persona & communication settings for the active account."""
+    return resolve_account_soul(current)
+
+
+@router.put("/soul")
+async def update_account_soul(
+    req: AccountSoulUpdateRequest,
+    current: Account = Depends(get_current_account),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Persist updated Muse SOUL.md settings for the active account."""
+    merged = resolve_account_soul(current)
+    if req.agentName is not None and req.agentName.strip():
+        merged["agentName"] = req.agentName.strip()[:40]
+    if req.persona in ("marlo", "nova", "cloud", "aura"):
+        merged["persona"] = req.persona
+    if req.tone in ("warm", "concise", "executive"):
+        merged["tone"] = req.tone
+    if req.proactivity in ("high", "balanced", "quiet"):
+        merged["proactivity"] = req.proactivity
+    if req.bio is not None and req.bio.strip():
+        merged["bio"] = req.bio.strip()[:600]
+    current.soul_json = merged
+    current.updated_at = now_cst()
+    db.commit()
+    return merged
 
 
 @router.get("")

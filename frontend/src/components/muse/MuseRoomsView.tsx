@@ -20,6 +20,9 @@ import type {
   DeviceNode,
   InjectionScanResult,
   MemorySnapshot,
+  MuseArtifact,
+  MuseBriefingResult,
+  MuseIdeaItem,
   MuseRoom,
   PlatformKey,
   QuotesBundle,
@@ -40,6 +43,7 @@ import {
 import { purifyDisplayText, translateEnum } from '../../utils/i18n'
 import { StatusBadge } from '../common/StatusBadge'
 import type { WeChatQuickScenario } from '../wechat/WeChatCompanionPane'
+import { MarkdownProse } from './MarkdownProse'
 
 interface MuseRoomsViewProps {
   room: Exclude<MuseRoom, 'chat'>
@@ -47,6 +51,10 @@ interface MuseRoomsViewProps {
   selectedTaskId: string | null
   taskDetail: TaskDetail | null
   quotesBundle: QuotesBundle
+  artifacts: MuseArtifact[]
+  museIdeas: MuseIdeaItem[]
+  latestBriefing: MuseBriefingResult | null
+  briefingBusy: boolean
   approvals: Approval[]
   nodes: DeviceNode[]
   platformOverrides: Partial<Record<PlatformKey, 'AUTHORIZED' | 'SESSION_EXPIRED'>>
@@ -67,6 +75,9 @@ interface MuseRoomsViewProps {
   onCancelTask: (taskId: string) => Promise<void>
   onCreateDrillTask: () => Promise<void>
   onRefreshQuotes: () => Promise<void>
+  onOpenArtifact: (artifactId: string) => Promise<void>
+  onDeleteArtifact: (artifactId: string) => Promise<void>
+  onGenerateBriefing: () => Promise<void>
   onReplaySkill: (skill: SkillRecord) => Promise<void>
   onTriggerMonitor: (monitor: ScheduledMonitor) => Promise<void>
   onToggleMonitorStatus: (monitor: ScheduledMonitor) => Promise<void>
@@ -93,6 +104,10 @@ export function MuseRoomsView({
   selectedTaskId,
   taskDetail,
   quotesBundle,
+  artifacts,
+  museIdeas,
+  latestBriefing,
+  briefingBusy,
   approvals,
   nodes,
   platformOverrides,
@@ -113,6 +128,9 @@ export function MuseRoomsView({
   onCancelTask,
   onCreateDrillTask,
   onRefreshQuotes,
+  onOpenArtifact,
+  onDeleteArtifact,
+  onGenerateBriefing,
   onReplaySkill,
   onTriggerMonitor,
   onToggleMonitorStatus,
@@ -124,7 +142,7 @@ export function MuseRoomsView({
   onSendIdeaToChat,
   onTriggerScenario,
 }: MuseRoomsViewProps) {
-  const [libraryTab, setLibraryTab] = useState<'all' | 'quotes' | 'skills' | 'monitors'>('all')
+  const [libraryTab, setLibraryTab] = useState<'all' | 'artifacts' | 'quotes' | 'skills' | 'monitors'>('all')
   const [showRawAuditInGoal, setShowRawAuditInGoal] = useState(false)
 
   const personalizedIdeas = useMemo(() => {
@@ -394,6 +412,7 @@ export function MuseRoomsView({
               {(
                 [
                   ['all', '全部'],
+                  ['artifacts', `交互成果 (${artifacts.length})`],
                   ['quotes', `比价方案 (${quotesBundle.quotes.length})`],
                   ['skills', `可复用技能 (${skills.length})`],
                   ['monitors', `定时巡检 (${monitors.length})`],
@@ -410,6 +429,61 @@ export function MuseRoomsView({
               ))}
             </div>
           </div>
+
+          {(libraryTab === 'all' || libraryTab === 'artifacts') && (
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <strong style={{ fontSize: 15 }}>交互应用与深度成果（Artifacts / Spaces）</strong>
+                <span style={{ fontSize: 12, color: 'var(--muse-ink-3)' }}>
+                  支持 HTML 交互看板、Markdown 调研报告与 CSV 数据表
+                </span>
+              </div>
+              {artifacts.length === 0 ? (
+                <div className="muse-editorial-card" style={{ fontSize: 13, color: 'var(--muse-ink-2)' }}>
+                  还没有生成的交互成果。试试在「主对话」里说「用 Python 沙箱算 50 万房贷并做一个交互式 HTML 测算看板」，成果会自动归档到这里！
+                </div>
+              ) : (
+                <div className="muse-editorial-grid">
+                  {artifacts.map((art) => (
+                    <div key={art.id} className="muse-editorial-card">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <span className="muse-nav-badge is-sage">
+                          {art.artifact_type === 'HTML_APP'
+                            ? '✨ 交互应用'
+                            : art.artifact_type === 'CSV_TABLE'
+                              ? '📊 数据表'
+                              : '📄 深度文档'}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--muse-ink-3)' }}>
+                          {formatIsoTime(art.created_at)}
+                        </span>
+                      </div>
+                      <strong style={{ fontSize: 14.5, lineHeight: 1.4 }}>{art.title}</strong>
+                      <p style={{ margin: 0, fontSize: 12.5, color: 'var(--muse-ink-2)', lineHeight: 1.55 }}>
+                        {art.summary || '点击打开交互预览或下载保存'}
+                      </p>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void onOpenArtifact(art.id)}
+                        >
+                          打开预览
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger-outline"
+                          onClick={() => void onDeleteArtifact(art.id)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {(libraryTab === 'all' || libraryTab === 'quotes') && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -570,9 +644,10 @@ export function MuseRoomsView({
   }
 
   /* ========================================================================
-     ROOM: IDEAS (灵感建议)
+     ROOM: IDEAS (灵感建议 — 由后端 MEMORY.md 与近期目标动态生成)
      ======================================================================== */
   if (room === 'ideas') {
+    const activeIdeas = museIdeas.length > 0 ? museIdeas : personalizedIdeas
     return (
       <div className="muse-room-scroll">
         <div className="muse-room-inner">
@@ -580,13 +655,13 @@ export function MuseRoomsView({
             <div>
               <h1 className="muse-room-title">灵感建议</h1>
               <p className="muse-room-subtitle">
-                Runa 结合你的长期记忆与常见生活场景，主动整理了可直接交付的事务建议，点击即刻办理。
+                Runa 结合你的 MEMORY.md 长期记忆、近期目标与 10 项自主执行工具，为你整理可直接交付的建议。
               </p>
             </div>
           </div>
 
           <div className="muse-editorial-grid">
-            {personalizedIdeas.map((idea) => (
+            {activeIdeas.map((idea) => (
               <div
                 key={idea.title}
                 className="muse-editorial-card is-interactive"
@@ -618,7 +693,7 @@ export function MuseRoomsView({
   }
 
   /* ========================================================================
-     ROOM: FEED (动态简报)
+     ROOM: FEED (动态简报 — 个人晨报/实时后台动态流)
      ======================================================================== */
   if (room === 'feed') {
     return (
@@ -628,10 +703,35 @@ export function MuseRoomsView({
             <div>
               <h1 className="muse-room-title">动态简报</h1>
               <p className="muse-room-subtitle">
-                你的个人后台动态流：汇总低价巡检触发、任务完成提醒与关键安全事件。
+                你的个人编辑简报与后台动态流：实时汇总天气、推进中目标、低价巡检与安全事件。
               </p>
             </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={briefingBusy}
+              onClick={() => void onGenerateBriefing()}
+            >
+              <Sparkles size={13} />
+              <span>{briefingBusy ? '正在整理今日简报...' : '生成今日个人简报'}</span>
+            </button>
           </div>
+
+          {latestBriefing && (
+            <article className="muse-editorial-card" style={{ borderColor: 'rgba(21, 128, 61, 0.25)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span className="muse-nav-badge is-sage">✨ 最新个人简报 · 已存入成果库</span>
+                <button
+                  type="button"
+                  className="muse-edit-link"
+                  onClick={() => void onOpenArtifact(latestBriefing.artifact.id)}
+                >
+                  打开文档预览 →
+                </button>
+              </div>
+              <MarkdownProse text={latestBriefing.content} />
+            </article>
+          )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {liveEvents.slice(0, 12).map((evt, idx) => (

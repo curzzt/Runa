@@ -591,6 +591,9 @@ class Account(Base):
     default_conversation_id: Mapped[str] = mapped_column(
         String(64), nullable=False, unique=True
     )
+    soul_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONVariant, nullable=False, default=dict
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=now_cst
     )
@@ -637,5 +640,47 @@ class WeChatChannelBinding(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
     )
+
+
+class Artifact(Base):
+    """Rich interactive deliverables created by the Muse agent (HTML apps/Spaces, Markdown docs, CSV tables, JSON reports)."""
+
+    __tablename__ = "artifacts"
+    __table_args__ = (
+        CheckConstraint(
+            "artifact_type IN ('HTML_APP', 'MARKDOWN_DOC', 'CSV_TABLE', 'JSON_DATA')",
+            name="chk_artifacts_type",
+        ),
+        Index("idx_artifacts_account_created", "account_id", "created_at"),
+        Index("idx_artifacts_task", "task_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(36), nullable=False, default="acc_owner_default"
+    )
+    task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    conversation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    artifact_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="MARKDOWN_DOC"
+    )  # HTML_APP | MARKDOWN_DOC | CSV_TABLE | JSON_DATA
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    mime_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="text/markdown"
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONVariant, nullable=False, default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
+    )
+
 
 

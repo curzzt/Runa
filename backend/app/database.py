@@ -116,7 +116,7 @@ class DatabaseManager:
             seed_initial_data(db)
 
     def _ensure_multi_account_columns(self) -> None:
-        """Idempotently add account_id column to existing PG/SQLite tables without downtime."""
+        """Idempotently add multi-account & Muse soul columns to existing PG/SQLite tables without downtime."""
         tables = ("tasks", "chat_messages")
         with self.engine.begin() as conn:
             for tbl in tables:
@@ -137,6 +137,21 @@ class DatabaseManager:
                             f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS account_id VARCHAR(36) DEFAULT 'acc_owner_default'"
                         )
                     )
+            if self.engine_kind == "sqlite":
+                acc_cols = {
+                    row[1]
+                    for row in conn.execute(text("PRAGMA table_info(accounts)")).fetchall()
+                }
+                if "soul_json" not in acc_cols:
+                    conn.execute(
+                        text("ALTER TABLE accounts ADD COLUMN soul_json JSON DEFAULT '{}'")
+                    )
+            else:
+                conn.execute(
+                    text(
+                        "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS soul_json JSONB DEFAULT '{}'::jsonb"
+                    )
+                )
 
     def ping(self) -> tuple[bool, float]:
         t0 = time.perf_counter()

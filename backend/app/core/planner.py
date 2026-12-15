@@ -818,17 +818,46 @@ def _deterministic_extract_and_plan(
             text,
         )
     )
+    is_muse_agent_task = any(
+        kw in text.lower()
+        for kw in (
+            "artifact",
+            "html",
+            "看板",
+            "仪表盘",
+            "小工具",
+            "space",
+            "交互页",
+            "交互式",
+            "python",
+            "沙箱",
+            "写代码",
+            "编写脚本",
+            "联网调研",
+            "深度调研",
+            "房贷",
+            "复利",
+            "测算",
+            "csv",
+            "成果库",
+        )
+    )
     if (
         not scen
         and not fault
-        and explicit_budget is None
-        and not is_travel_kw
-        and not has_directional_route
+        and (
+            is_muse_agent_task
+            or (
+                explicit_budget is None
+                and not is_travel_kw
+                and not has_directional_route
+            )
+        )
     ):
         short_title = re.sub(r"\s+", " ", text)[:36]
         return {
             "intent_type": "GENERAL_ASSISTANT",
-            "title": f"智能对话与任务解答：{short_title}",
+            "title": short_title,
             "planner_provider": "deterministic_smart_fallback",
             "constraints": {
                 "query": text,
@@ -837,7 +866,7 @@ def _deterministic_extract_and_plan(
             "steps": [
                 {
                     "step_key": "deepseek_reasoning_reply",
-                    "name": "调用大模型引擎进行深度意图推理与解答生成",
+                    "name": "Muse 自主规划与多步工具执行",
                     "stage": "EXECUTE",
                     "tool_name": "planner.llm_assistant",
                     "executor_tier": "TIER1_API",
