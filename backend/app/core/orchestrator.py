@@ -13,6 +13,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import runtime_config
+from app.core.memory import (
+    extract_and_save_explicit_preferences,
+    format_preferences_prompt,
+    load_conversation_history,
+    load_recent_travel_context,
+    load_user_preferences,
+)
 from app.core.planner import generate_assistant_reply, generate_execution_plan
 from app.core.sentinel import (
     consume_one_time_token,
@@ -172,6 +179,7 @@ async def create_and_run_task(
     source_channel: str = "WECHAT",
     sender_id: str = "wxid_runa_owner_01",
     conversation_id: str = "conv_wechat_primary",
+    inbound_message_id: str | None = None,
     explicit_budget: float | None = None,
     scenario_type: str | None = None,
     fault_injection: str | None = None,
@@ -190,6 +198,36 @@ async def create_and_run_task(
         direct_conclusion_mode
         if direct_conclusion_mode is not None
         else (is_wechat_channel and not fault_injection)
+    )
+
+    # Capture explicit durable preferences and load active session memory before creating the new task
+    try:
+        extract_and_save_explicit_preferences(
+            db,
+            sender_id=sender_id,
+            conversation_id=conversation_id,
+            text=raw_input,
+        )
+    except Exception as exc:
+        logger.debug("Preference extraction skipped: %s", exc)
+
+    conversation_history = load_conversation_history(
+        db,
+        conversation_id=conversation_id,
+        sender_id=sender_id,
+        exclude_message_id=inbound_message_id,
+        exclude_latest_text=raw_input,
+    )
+    user_prefs = load_user_preferences(
+        db,
+        sender_id=sender_id,
+        conversation_id=conversation_id,
+    )
+    preferences_prompt = format_preferences_prompt(user_prefs)
+    recent_travel_context = load_recent_travel_context(
+        db,
+        conversation_id=conversation_id,
+        sender_id=sender_id,
     )
 
     ts = now_cst()
@@ -245,6 +283,9 @@ async def create_and_run_task(
             scenario_type=scenario_type,
             fault_injection=fault_injection,
             direct_conclusion_mode=direct_mode,
+            conversation_history=conversation_history,
+            preferences_prompt=preferences_prompt,
+            recent_travel_context=recent_travel_context,
         )
 
         task.title = plan["title"]
@@ -255,6 +296,8 @@ async def create_and_run_task(
             "replan_count": 0,
             "step_count": len(plan["steps"]),
             "direct_conclusion_mode": direct_mode,
+            "context_history_messages": len(conversation_history),
+            "long_term_preferences": len(user_prefs),
         }
         if plan["constraints"].get("budget_limit_cny") is not None:
             task.budget_limit_cny = Decimal(
@@ -341,6 +384,8 @@ async def create_and_run_task(
                 conversation_id=conversation_id,
                 emit_wechat=emit_wechat_cards,
                 on_stream_delta=on_stream_delta,
+                conversation_history=conversation_history,
+                preferences_prompt=preferences_prompt,
             )
             outbound_msgs.extend(extra)
         else:
@@ -531,6 +576,8 @@ async def _execute_general_assistant_pipeline(
     conversation_id: str,
     emit_wechat: bool,
     on_stream_delta: Any | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
+    preferences_prompt: str = "",
 ) -> list[ChatMessage]:
     msgs: list[ChatMessage] = []
     stp_llm = _find_step(task, "deepseek_reasoning_reply")
@@ -538,10 +585,19 @@ async def _execute_general_assistant_pipeline(
     if stp_llm:
         stp_llm.status = "RUNNING"
         stp_llm.started_at = now_cst()
-        stp_llm.input_payload = {"query": task.raw_input}
+        stp_llm.input_payload = {
+            "query": task.raw_input,
+            "context_history_messages": len(conversation_history or []),
+            "has_long_term_preferences": bool(preferences_prompt),
+        }
         db.flush()
 
-    llm_res = await generate_assistant_reply(task.raw_input, on_delta=on_stream_delta)
+    llm_res = await generate_assistant_reply(
+        task.raw_input,
+        on_delta=on_stream_delta,
+        conversation_history=conversation_history,
+        preferences_prompt=preferences_prompt,
+    )
     reply_text = _scrub_wechat_conclusion_text(
         llm_res["reply"], allow_budget=(task.budget_limit_cny is not None)
     )
@@ -554,6 +610,7 @@ async def _execute_general_assistant_pipeline(
             "provider": llm_res["provider"],
             "model": llm_res["model"],
             "reply_length": len(reply_text),
+            "history_messages_used": llm_res.get("history_messages_used", 0),
         }
         await ws_hub.broadcast("STEP_UPDATED", serialize_step(stp_llm))
 
@@ -575,7 +632,12 @@ async def _execute_general_assistant_pipeline(
         severity="INFO",
         task_id=task.id,
         target_resource=f"llm://{llm_res['model']}",
-        payload={"summary": f"已完成大模型推理应答（模型：{llm_res['model']}），零外部写操作副作用"},
+        payload={
+            "summary": (
+                f"已完成大模型多轮上下文推理应答（模型：{llm_res['model']}，"
+                f"参考前 {llm_res.get('history_messages_used', 0)} 条对话），零外部写操作副作用"
+            )
+        },
     )
 
     task.result_summary_json = {
@@ -584,6 +646,7 @@ async def _execute_general_assistant_pipeline(
         "assistant_reply": reply_text,
         "model": llm_res["model"],
         "provider": llm_res["provider"],
+        "history_messages_used": llm_res.get("history_messages_used", 0),
     }
     transition_task_atomic(db, task, "SUCCEEDED")
     await ws_hub.broadcast(

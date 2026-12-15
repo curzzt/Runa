@@ -15,6 +15,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import runtime_config, settings
+from app.core.memory import (
+    execute_memory_command,
+    get_memory_snapshot,
+    parse_memory_command,
+    reset_conversation_memory,
+    upsert_user_memory,
+)
 from app.core.orchestrator import create_and_run_task
 from app.core.sentinel import record_audit_log
 from app.database import db_manager, get_db
@@ -24,6 +31,7 @@ from app.infra.wecom_client import WeComCryptoError, WeComInboundMessage, wecom_
 from app.infra.ws_hub import ws_hub
 from app.models.entities import ChatMessage
 from app.schemas.contracts import (
+    MemorySaveRequest,
     OpenClawWebhookRequest,
     PairingActionRequest,
     RunaAPIError,
@@ -105,6 +113,46 @@ async def list_wechat_messages(
     return [serialize_chat_message(m) for m in rows]
 
 
+async def _handle_memory_command_if_matched(
+    db: Session,
+    *,
+    text: str,
+    conversation_id: str,
+    sender_id: str,
+    channel: str,
+    push_wecom: bool = False,
+) -> tuple[str, ChatMessage] | None:
+    cmd = parse_memory_command(text)
+    if cmd is None:
+        return None
+    reply_text = execute_memory_command(
+        db,
+        cmd,
+        conversation_id=conversation_id,
+        sender_id=sender_id,
+    )
+    out = ChatMessage(
+        id=new_id("msg"),
+        conversation_id=conversation_id,
+        channel=channel,
+        direction="OUTBOUND",
+        sender_id="runa_agent",
+        msg_type="MEMORY_NOTICE",
+        content=reply_text,
+        structured_card_json={"memory_action": cmd[0]},
+        created_at=now_cst(),
+    )
+    db.add(out)
+    db.commit()
+    await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(out))
+    if push_wecom and runtime_config.wecom_enabled and wecom_client.is_push_configured:
+        try:
+            await wecom_client.send_text(reply_text, to_user=sender_id)
+        except Exception as exc:
+            logger.warning("WeCom memory reply push failed: %s", exc)
+    return reply_text, out
+
+
 @router.post("/messages", status_code=status.HTTP_201_CREATED)
 async def post_wechat_message(
     req: WeChatSendMessageRequest,
@@ -140,6 +188,28 @@ async def post_wechat_message(
         partition_key=req.sender_id,
     )
 
+    # Support explicit memory commands (新对话/清空记忆/查看记忆/记住.../忘记...)
+    if not req.scenario_type and not req.fault_injection:
+        mem_res = await _handle_memory_command_if_matched(
+            db,
+            text=req.content,
+            conversation_id=req.conversation_id,
+            sender_id=req.sender_id,
+            channel=req.channel,
+            push_wecom=False,
+        )
+        if mem_res is not None:
+            reply_text, out_msg = mem_res
+            return {
+                "inbound_message": serialize_chat_message(inbound),
+                "ack_message": None,
+                "outbound_messages": [serialize_chat_message(out_msg)],
+                "task_id": None,
+                "task_status": "MEMORY_UPDATED",
+                "reply_text": reply_text,
+                "task": None,
+            }
+
     # Direct end-to-end execution delivering final conclusion in WeChat
     task, ack_msg, outbound_msgs = await create_and_run_task(
         db,
@@ -147,6 +217,7 @@ async def post_wechat_message(
         source_channel=req.channel,
         sender_id=req.sender_id,
         conversation_id=req.conversation_id,
+        inbound_message_id=inbound.id,
         scenario_type=req.scenario_type,
         fault_injection=req.fault_injection,
         emit_wechat_cards=True,
@@ -201,6 +272,33 @@ async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingRespo
             await ws_hub.broadcast("WECHAT_MESSAGE_NEW", inbound_serialized)
             yield _sse_frame("inbound", {"inbound_message": inbound_serialized})
 
+            # Support explicit memory commands directly in SSE stream
+            if not req.scenario_type and not req.fault_injection:
+                mem_res = await _handle_memory_command_if_matched(
+                    stream_db,
+                    text=req.content,
+                    conversation_id=req.conversation_id,
+                    sender_id=req.sender_id,
+                    channel=req.channel,
+                    push_wecom=False,
+                )
+                if mem_res is not None:
+                    reply_text, out_msg = mem_res
+                    yield _sse_frame("delta", {"delta": reply_text, "accumulated": reply_text})
+                    yield _sse_frame(
+                        "done",
+                        {
+                            "inbound_message": serialize_chat_message(inbound),
+                            "ack_message": None,
+                            "outbound_messages": [serialize_chat_message(out_msg)],
+                            "reply_text": reply_text,
+                            "task_id": None,
+                            "task_status": "MEMORY_UPDATED",
+                            "task": None,
+                        },
+                    )
+                    return
+
             delta_queue: asyncio.Queue[str] = asyncio.Queue()
 
             async def _on_delta(piece: str) -> None:
@@ -214,6 +312,7 @@ async def stream_wechat_message(req: WeChatSendMessageRequest) -> StreamingRespo
                     source_channel=req.channel,
                     sender_id=req.sender_id,
                     conversation_id=req.conversation_id,
+                    inbound_message_id=inbound.id,
                     scenario_type=req.scenario_type,
                     fault_injection=req.fault_injection,
                     emit_wechat_cards=True,
@@ -329,6 +428,30 @@ async def openclaw_weixin_stream(
             stream_db.commit()
             await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
 
+            if not req.fault_injection:
+                mem_res = await _handle_memory_command_if_matched(
+                    stream_db,
+                    text=req.text,
+                    conversation_id="conv_wechat_primary",
+                    sender_id=req.from_wxid,
+                    channel="OPENCLAW_WEIXIN",
+                    push_wecom=False,
+                )
+                if mem_res is not None:
+                    reply_text, _ = mem_res
+                    yield _sse_frame("delta", {"delta": reply_text, "accumulated": reply_text})
+                    yield _sse_frame(
+                        "done",
+                        {
+                            "accepted": True,
+                            "deduplicated": False,
+                            "task_id": None,
+                            "task_status": "MEMORY_UPDATED",
+                            "reply_text": reply_text,
+                        },
+                    )
+                    return
+
             delta_queue: asyncio.Queue[str] = asyncio.Queue()
 
             async def _on_delta(piece: str) -> None:
@@ -341,6 +464,7 @@ async def openclaw_weixin_stream(
                     raw_input=req.text,
                     source_channel="OPENCLAW_WEIXIN",
                     sender_id=req.from_wxid,
+                    inbound_message_id=inbound.id,
                     fault_injection=req.fault_injection,
                     emit_wechat_cards=True,
                     direct_conclusion_mode=(False if req.fault_injection else True),
@@ -456,11 +580,32 @@ async def openclaw_weixin_webhook(
 
     await ws_hub.broadcast("WECHAT_MESSAGE_NEW", serialize_chat_message(inbound))
 
+    # Support explicit memory commands (新对话/清空记忆/查看记忆/记住.../忘记...)
+    if not req.fault_injection:
+        mem_res = await _handle_memory_command_if_matched(
+            db,
+            text=req.text,
+            conversation_id="conv_wechat_primary",
+            sender_id=req.from_wxid,
+            channel="OPENCLAW_WEIXIN",
+            push_wecom=False,
+        )
+        if mem_res is not None:
+            reply_text, _ = mem_res
+            return {
+                "accepted": True,
+                "deduplicated": False,
+                "task_id": None,
+                "task_status": "MEMORY_UPDATED",
+                "reply_text": reply_text,
+            }
+
     task, ack_msg, outbound_msgs = await create_and_run_task(
         db,
         raw_input=req.text,
         source_channel="OPENCLAW_WEIXIN",
         sender_id=req.from_wxid,
+        inbound_message_id=inbound.id,
         fault_injection=req.fault_injection,
         emit_wechat_cards=True,
         direct_conclusion_mode=(False if req.fault_injection else True),
@@ -638,12 +783,25 @@ async def _process_wecom_inbound_message(
                 )
                 return
 
+            # 0. Explicit memory commands (新对话/清空记忆/查看记忆/记住.../忘记...)
+            mem_res = await _handle_memory_command_if_matched(
+                db,
+                text=text,
+                conversation_id="conv_wechat_primary",
+                sender_id=from_user,
+                channel="WECOM",
+                push_wecom=True,
+            )
+            if mem_res is not None:
+                return
+
             task, _, _ = await create_and_run_task(
                 db,
                 raw_input=text,
                 source_channel="WECOM",
                 sender_id=from_user,
                 conversation_id="conv_wechat_primary",
+                inbound_message_id=inbound_msg_id,
                 emit_wechat_cards=True,
                 direct_conclusion_mode=True,
             )
@@ -838,4 +996,64 @@ async def test_wecom_push(req: WeComTestPushRequest) -> dict[str, Any]:
             details=result,
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Context Memory Management Endpoints (/api/v1/wechat/memory)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/memory")
+async def get_wechat_memory(
+    conversation_id: str = Query(default="conv_wechat_primary"),
+    sender_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return active short-term context turn count and saved long-term preferences."""
+    return get_memory_snapshot(
+        db,
+        conversation_id=conversation_id,
+        sender_id=sender_id,
+    )
+
+
+@router.post("/memory", status_code=status.HTTP_201_CREATED)
+async def save_wechat_memory(
+    req: MemorySaveRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Persist a long-term user preference or fact memory."""
+    row = upsert_user_memory(
+        db,
+        sender_id=req.sender_id,
+        conversation_id=req.conversation_id,
+        content=req.content,
+        memory_key=req.memory_key,
+        category=req.category if req.category in ("PREFERENCE", "FACT") else "PREFERENCE",
+        source_text=req.content,
+    )
+    return {
+        "id": row.id,
+        "key": row.memory_key,
+        "category": row.category,
+        "content": row.content,
+        "updated_at": to_iso8601(row.updated_at),
+    }
+
+
+@router.delete("/memory")
+async def clear_wechat_memory(
+    conversation_id: str = Query(default="conv_wechat_primary"),
+    sender_id: str | None = Query(default=None),
+    include_preferences: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Reset short-term conversation context (non-destructive) and optionally clear preferences."""
+    return reset_conversation_memory(
+        db,
+        conversation_id=conversation_id,
+        sender_id=sender_id,
+        include_preferences=include_preferences,
+    )
+
 

@@ -753,4 +753,173 @@ async def test_wechat_sse_streaming_endpoints(live_client: AsyncClient) -> None:
         assert "event: done" in oc_raw
 
 
+async def test_multi_turn_context_memory_preferences_and_reset(live_client: AsyncClient) -> None:
+    """Verify short-term multi-turn history injection, long-term preferences, and non-destructive reset."""
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, reply: str) -> None:
+            self._reply = reply
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "model": "deepseek-flash",
+                "choices": [{"message": {"content": self._reply}}],
+            }
+
+    class _FakeLLMClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeLLMClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, *, headers: Any = None, json: Any = None, **kwargs: Any) -> _FakeResp:
+            captured_payloads.append(json)
+            turn_no = len(captured_payloads)
+            return _FakeResp(f"收到第 {turn_no} 轮提问，已结合上下文作答。")
+
+    runtime_config.update(
+        {
+            "planner_mode": "openai_compatible",
+            "llm_base_url": "https://api.deepseek.com/v1",
+            "llm_model": "deepseek-flash",
+            "llm_api_key": "sk-test-memory-key-123456",
+            "wecom_enabled": False,
+        }
+    )
+
+    with patch("app.core.planner.httpx.AsyncClient", _FakeLLMClient):
+        # 1. Save a long-term preference via natural chat command
+        r_save = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "记住我常住杭州，出差住酒店优先亚朵", "sender_id": "owner_mem"},
+        )
+        assert r_save.status_code == 201
+        assert r_save.json()["task_status"] == "MEMORY_UPDATED"
+        assert "已记住" in r_save.json()["reply_text"]
+
+        # 2. Turn 1 general assistant question
+        r_t1 = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "我最近想学 Python 异步编程，给我列两个核心概念", "sender_id": "owner_mem"},
+        )
+        assert r_t1.status_code == 201
+        assert len(captured_payloads) == 1
+        msgs_t1 = captured_payloads[0]["messages"]
+        assert msgs_t1[0]["role"] == "system"
+        assert "常住杭州" in msgs_t1[0]["content"]
+        assert msgs_t1[-1] == {
+            "role": "user",
+            "content": "我最近想学 Python 异步编程，给我列两个核心概念",
+        }
+
+        # 3. Turn 2 follow-up -> must carry Turn 1 user + assistant history!
+        r_t2 = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "展开讲讲第二个概念", "sender_id": "owner_mem"},
+        )
+        assert r_t2.status_code == 201
+        assert len(captured_payloads) == 2
+        msgs_t2 = captured_payloads[1]["messages"]
+        roles_t2 = [m["role"] for m in msgs_t2]
+        assert roles_t2 == ["system", "user", "assistant", "user"]
+        assert "Python 异步编程" in msgs_t2[1]["content"]
+        assert "第 1 轮提问" in msgs_t2[2]["content"]
+        assert msgs_t2[3]["content"] == "展开讲讲第二个概念"
+
+        # 4. Inspect memory via REST API
+        r_mem = await live_client.get(
+            "/api/v1/wechat/memory",
+            params={"conversation_id": "conv_wechat_primary", "sender_id": "owner_mem"},
+        )
+        assert r_mem.status_code == 200
+        snap = r_mem.json()
+        assert snap["short_term_turn_count"] == 2
+        assert len(snap["preferences"]) >= 1
+
+        # 5. Reset short-term memory via chat ("新对话") -> clears history, keeps preferences & chat archive
+        r_reset = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "新对话", "sender_id": "owner_mem"},
+        )
+        assert r_reset.status_code == 201
+        assert "已开启全新对话" in r_reset.json()["reply_text"]
+
+        # 6. Turn 3 after reset -> history is empty, but long-term preference still present!
+        r_t3 = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "推荐一本好书", "sender_id": "owner_mem"},
+        )
+        assert r_t3.status_code == 201
+        msgs_t3 = captured_payloads[2]["messages"]
+        assert [m["role"] for m in msgs_t3] == ["system", "user"]
+        assert "常住杭州" in msgs_t3[0]["content"]
+
+        # Chat timeline archive is still intact (non-destructive)
+        r_hist = await live_client.get("/api/v1/wechat/messages")
+        assert len(r_hist.json()) >= 6
+
+        # 7. Full clear ("清空全部记忆") clears long-term preferences too
+        r_clr = await live_client.post(
+            "/api/v1/wechat/messages",
+            json={"content": "清空全部记忆", "sender_id": "owner_mem"},
+        )
+        assert r_clr.status_code == 201
+        r_mem_after = await live_client.get(
+            "/api/v1/wechat/memory",
+            params={"conversation_id": "conv_wechat_primary", "sender_id": "owner_mem"},
+        )
+        assert r_mem_after.json()["preferences"] == []
+
+
+async def test_travel_followup_inherits_safely_and_new_trip_stays_zero_hallucination() -> None:
+    """Follow-up refinement inherits active trip slots; a new destination trip never leaks old slots."""
+    from app.core.planner import generate_execution_plan
+
+    runtime_config.update({"planner_mode": "fallback", "llm_api_key": ""})
+    plan1 = await generate_execution_plan("周五杭州去成都双人周末游，预算4000元")
+    assert plan1["constraints"]["origin"] == "杭州"
+    assert plan1["constraints"]["destination"] == "成都"
+    assert plan1["constraints"]["passenger_count"] == 2
+    assert plan1["constraints"]["budget_limit_cny"] == 4000.0
+
+    recent_ctx = {
+        "task_id": "tsk_prev_cd",
+        "title": plan1["title"],
+        "raw_input": "周五杭州去成都双人周末游，预算4000元",
+        "constraints": plan1["constraints"],
+    }
+
+    # Follow-up modification: changes budget only, preserves Hangzhou->Chengdu 2 pax
+    plan2 = await generate_execution_plan(
+        "预算改成2500，酒店换成亚朵",
+        recent_travel_context=recent_ctx,
+    )
+    assert plan2["intent_type"] == "TRAVEL_PLAN_BOOKING"
+    assert plan2["constraints"]["origin"] == "杭州"
+    assert plan2["constraints"]["destination"] == "成都"
+    assert plan2["constraints"]["passenger_count"] == 2
+    assert plan2["constraints"]["budget_limit_cny"] == 2500.0
+    assert plan2["constraints"]["followup_from_task_id"] == "tsk_prev_cd"
+
+    # Brand-new trip to Sanya without stating budget/origin/pax -> ZERO leakage from Chengdu!
+    plan3 = await generate_execution_plan(
+        "下周去三亚住两晚民宿",
+        recent_travel_context=recent_ctx,
+    )
+    assert plan3["constraints"]["destination"] == "三亚"
+    assert plan3["constraints"]["origin"] is None
+    assert plan3["constraints"]["budget_limit_cny"] is None
+    assert plan3["constraints"]["passenger_count"] is None
+    assert "followup_from_task_id" not in plan3["constraints"]
+
+
+
 

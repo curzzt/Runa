@@ -538,3 +538,31 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=now_cst
     )
+
+
+class UserMemory(Base):
+    """Persistent user preference memory & per-conversation context reset checkpoints."""
+
+    __tablename__ = "user_memories"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_key", "category", "memory_key", name="uq_user_memory_scope_key"
+        ),
+        Index("idx_user_memories_user_cat", "user_key", "category", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    category: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PREFERENCE"
+    )  # PREFERENCE | FACT | CONTEXT_RESET
+    memory_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=now_cst, onupdate=now_cst
+    )
+

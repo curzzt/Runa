@@ -1251,6 +1251,116 @@ def _build_chat_completion_payload(
     return payload
 
 
+_FOLLOWUP_CUE_RE = re.compile(
+    r"刚才|上面|上一[个轮条次]|那个(?:方案|行程|酒店|报价)|改成|改为|换成|换个|换一[个家间]|调成|调整为|太贵|便宜[点一]|再加一晚|加住|改坐|改飞|顺便"
+)
+_TRAVEL_PARAM_CUE_RE = re.compile(
+    r"预算|上限|酒店|民宿|亚朵|高铁|动车|机票|航班|自驾|便宜|太贵|\d\s*[人位晚]|双人|单人|三人"
+)
+
+
+def _apply_followup_travel_context(
+    raw_input: str,
+    base_plan: dict[str, Any],
+    recent_travel_context: dict[str, Any] | None,
+    *,
+    explicit_budget: float | None = None,
+    scenario_type: str | None = None,
+    fault_injection: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Safely inherit previous trip constraints ONLY when the user is clearly refining an active trip.
+    Brand-new trips to a different destination NEVER inherit old budget/origin/pax (zero hallucination).
+    """
+    if not recent_travel_context or scenario_type or fault_injection:
+        return base_plan, False
+    if base_plan["intent_type"] in ("WEB_SAFE_SCRAPE", "TICKET_MONITOR"):
+        return base_plan, False
+
+    prev_c = dict(recent_travel_context.get("constraints") or {})
+    prev_dest = str(prev_c.get("destination") or "").strip()
+    if not prev_dest:
+        return base_plan, False
+
+    cur_orig, cur_dest = _extract_cities(raw_input)
+    # Different destination mentioned -> brand-new trip, never inherit old parameters!
+    if cur_dest and _base_city(cur_dest) != _base_city(prev_dest):
+        return base_plan, False
+
+    has_followup_cue = bool(_FOLLOWUP_CUE_RE.search(raw_input))
+    has_travel_param = bool(_TRAVEL_PARAM_CUE_RE.search(raw_input))
+    is_followup = (
+        has_followup_cue
+        and (base_plan["intent_type"] in ("TRAVEL_PLAN_BOOKING", "PRICE_COMPARISON") or has_travel_param)
+    ) or (
+        base_plan["intent_type"] in ("TRAVEL_PLAN_BOOKING", "PRICE_COMPARISON")
+        and cur_dest is None
+        and cur_orig is None
+        and has_travel_param
+    )
+    if not is_followup:
+        return base_plan, False
+
+    # Upgrade GENERAL_ASSISTANT (e.g. "预算改成2500" or "太贵了换便宜点的") into a travel refinement plan
+    if base_plan["intent_type"] == "GENERAL_ASSISTANT":
+        synthetic_prompt = f"{prev_dest} 酒店 {raw_input}"
+        base_plan = _deterministic_extract_and_plan(
+            synthetic_prompt,
+            explicit_budget=explicit_budget,
+        )
+
+    merged = dict(prev_c)
+    merged["followup_from_task_id"] = recent_travel_context.get("task_id")
+
+    new_budget = _extract_explicit_budget(raw_input, explicit_budget)
+    if new_budget is not None:
+        merged["budget_limit_cny"] = new_budget
+    new_pax = _extract_passenger_count(raw_input)
+    if new_pax is not None:
+        merged["passenger_count"] = new_pax
+        merged["passengers_redacted"] = (
+            ["张* (成人)", "李* (成人)"][:new_pax]
+            if new_pax <= 2
+            else [f"出行人{i}* (成人)" for i in range(1, new_pax + 1)]
+        )
+    if cur_orig:
+        merged["origin"] = cur_orig
+    new_dep, new_ret, new_nights, date_explicit, _ = _extract_dates_and_nights(raw_input)
+    if date_explicit:
+        merged["depart_date"] = new_dep
+        merged["return_date"] = new_ret
+        merged["nights"] = new_nights
+    if any(k in raw_input for k in ("高铁", "动车", "12306")) and "机票" not in raw_input:
+        merged["transport_mode"] = "rail_only" if not merged.get("hotel_requests") else "bundle"
+    elif any(k in raw_input for k in ("自驾", "开车")):
+        merged["transport_mode"] = "self_drive"
+    elif any(k in raw_input for k in ("机票", "航班", "改飞")):
+        merged["transport_mode"] = "bundle"
+
+    # Update hotel preferences if user asked for a specific brand or cheaper option
+    if isinstance(merged.get("hotel_requests"), list) and merged["hotel_requests"]:
+        updated_hotels = []
+        for h in merged["hotel_requests"]:
+            item = dict(h)
+            if "亚朵" in raw_input:
+                item["preference"] = "优先亚朵"
+                if "亚朵" not in str(item.get("suggested_property_name") or ""):
+                    item["suggested_property_name"] = f"{item.get('location') or prev_dest}亚朵酒店"
+            elif "民宿" in raw_input:
+                item["hotel_type"] = "homestay"
+                item["preference"] = "优先特色民宿"
+            elif any(k in raw_input for k in ("便宜", "性价比", "太贵")):
+                item["preference"] = "高性价比低价优先"
+            updated_hotels.append(item)
+        merged["hotel_requests"] = updated_hotels
+
+    base_plan["constraints"] = merged
+    orig_lbl = merged.get("origin")
+    pax_lbl = f" {merged['passenger_count']}人" if merged.get("passenger_count") else ""
+    route_lbl = f"{orig_lbl}↔{prev_dest}" if orig_lbl else prev_dest
+    base_plan["title"] = f"{route_lbl}{pax_lbl}行程比价与方案调整"
+    return base_plan, True
+
+
 async def generate_execution_plan(
     raw_input: str,
     *,
@@ -1258,14 +1368,25 @@ async def generate_execution_plan(
     scenario_type: str | None = None,
     fault_injection: str | None = None,
     direct_conclusion_mode: bool = False,
+    conversation_history: list[dict[str, str]] | None = None,
+    preferences_prompt: str = "",
+    recent_travel_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate structured DAG plan via OpenAI-compatible LLM (DeepSeek-V4.1-Flash-1214 / OpenAI) with strict zero-hallucination guardrails."""
+    """Generate structured DAG plan via OpenAI-compatible LLM (DeepSeek-V4.1-Flash-1214 / OpenAI) with strict zero-hallucination guardrails & session memory."""
     base_plan = _deterministic_extract_and_plan(
         raw_input,
         explicit_budget=explicit_budget,
         scenario_type=scenario_type,
         fault_injection=fault_injection,
         direct_conclusion_mode=direct_conclusion_mode,
+    )
+    base_plan, is_followup = _apply_followup_travel_context(
+        raw_input,
+        base_plan,
+        recent_travel_context,
+        explicit_budget=explicit_budget,
+        scenario_type=scenario_type,
+        fault_injection=fault_injection,
     )
 
     if runtime_config.effective_planner != "openai_compatible":
@@ -1281,15 +1402,39 @@ async def generate_execution_plan(
     det_pax = base_plan["constraints"].get("passenger_count")
     has_budget_kw = any(k in raw_input for k in ("预算", "上限", "控制在", "不超过", "以内"))
 
+    # Compact recent conversation snippet for contextual refinement (last 6 turns max)
+    history_block = ""
+    if conversation_history:
+        recent_turns = conversation_history[-6:]
+        lines = [
+            f"{'用户' if t['role'] == 'user' else 'Runa'}：{t['content'][:260]}"
+            for t in recent_turns
+        ]
+        history_block = (
+            "\n【本会话近期对话上下文（仅当用户明确在修改/追问上一轮行程时参考；若开启新目的地行程，严禁沿用旧预算/出发地/人数）】\n"
+            + "\n".join(lines)
+            + "\n"
+        )
+    if is_followup and recent_travel_context:
+        prev_brief = json.dumps(
+            {
+                k: recent_travel_context["constraints"].get(k)
+                for k in ("origin", "destination", "depart_date", "return_date", "passenger_count", "budget_limit_cny", "transport_mode")
+                if recent_travel_context["constraints"].get(k) is not None
+            },
+            ensure_ascii=False,
+        )
+        history_block += f"【当前正在修改的上一轮行程参数】{prev_brief}\n"
+
     # Enrichment via OpenAI-compatible / DeepSeek-V4.1-Flash-1214 (non-thinking fast JSON mode)
     try:
         prompt = (
             f"当前基准日期：{today_str}。\n"
             "请参考【小红书「点点」AI智能体】的高口碑旅行与选酒店回复风格（像一个替用户刷完几百篇真实住客评价、亲自踩过雷的懂行朋友，直接给能抄作业的干货结论），提取结构化槽位并输出合法 JSON 对象（不要输出任何额外说明）。\n"
             "【最高红线 1：严禁无中生有 / 严禁脑补默认参数】\n"
-            "1. 若用户原话未明确说出出发城市，origin 必须填 null（绝不允许默认填杭州或其他城市）！\n"
-            "2. 若用户原话未明确说出几个人出行，passenger_count 必须填 null（绝不允许默认填 2）！\n"
-            "3. 若用户原话未明确说出具体预算金额数字，budget_limit_cny 必须填 null（“性价比高”不是预算金额，必须填 null；且当 budget_limit_cny 为 null 时，所有文案中严禁出现“预算”二字，用“价格更亲民/性价比更高”代替）！\n"
+            "1. 若用户原话未明确说出出发城市（且非对上一轮行程的修改），origin 必须填 null（绝不允许默认填杭州或其他城市）！\n"
+            "2. 若用户原话未明确说出几个人出行（且非对上一轮行程的修改），passenger_count 必须填 null（绝不允许默认填 2）！\n"
+            "3. 若用户原话未明确说出具体预算金额数字（且非对上一轮行程的修改），budget_limit_cny 必须填 null（“性价比高”不是预算金额，必须填 null；且当 budget_limit_cny 为 null 时，所有文案中严禁出现“预算”二字，用“价格更亲民/性价比更高”代替）！\n"
             "4. transport_mode 枚举：提到自驾/开车填 \"self_drive\"；仅订酒店/民宿未提机票高铁填 \"hotel_only\"；仅查高铁填 \"rail_only\"；同时需大交通+住宿填 \"bundle\"。\n"
             "【最高红线 2：小红书「点点」式选酒店四件套（首选+推荐理由+备选及理由+选房避坑），零等待零审批】\n"
             "5. tldr_summary：1~2句『一句话省流结论』，一针见血点破这次行程/选住宿最怕踩什么坑、怎么选最顺最舒服（活人经验感，拒绝套话）。\n"
@@ -1318,7 +1463,13 @@ async def generate_execution_plan(
             '  "itinerary_plan": "若涉及行程安排，给出按天顺路不折返、带时间节奏与交通停车衔接的可执行路线（3~8行）；纯查单车票填 null",\n'
             '  "ai_insight": "硬核避坑锦囊（如官方抢船票公众号、码头过夜停车费、海岛防风穿搭等，不超过100字）"\n'
             "}\n"
+            f"{history_block}"
             f"用户原话：{raw_input}"
+        )
+        planner_sys = (
+            "你是 Runa 零幻觉决策攻略规划器（融合小红书「点点」AI 的真实住客经验编排力）。"
+            "严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求；选酒店必带推荐理由、具体备选及避坑细节。只输出合法 JSON。"
+            + (f"\n{preferences_prompt}" if preferences_prompt else "")
         )
         req_payload = _build_chat_completion_payload(
             model=runtime_config.llm_model,
@@ -1326,9 +1477,7 @@ async def generate_execution_plan(
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        "你是 Runa 零幻觉决策攻略规划器（融合小红书「点点」AI 的真实住客经验编排力）。严格遵循『未提及必为 null』原则，绝不捏造预算、出发地、人数或机票高铁需求；选酒店必带推荐理由、具体备选及避坑细节。只输出合法 JSON。"
-                    ),
+                    "content": planner_sys,
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -1357,11 +1506,11 @@ async def generate_execution_plan(
                     "TRAVEL_PLAN_BOOKING",
                     "PRICE_COMPARISON",
                 ):
-                    # 1. Origin: accept ONLY if explicitly present in raw_input
+                    # 1. Origin: accept ONLY if explicitly present in raw_input (or inherited during active follow-up)
                     llm_orig = llm_slots.get("origin")
                     if isinstance(llm_orig, str) and llm_orig.strip() and _text_mentions_city_token(raw_input, llm_orig):
                         c["origin"] = llm_orig.strip()
-                    elif llm_orig is None and c.get("origin") and not _text_mentions_city_token(raw_input, str(c["origin"])):
+                    elif not is_followup and llm_orig is None and c.get("origin") and not _text_mentions_city_token(raw_input, str(c["origin"])):
                         c["origin"] = None
 
                     # 2. Destination
@@ -1369,17 +1518,17 @@ async def generate_execution_plan(
                     if isinstance(llm_dest, str) and llm_dest.strip():
                         c["destination"] = llm_dest.strip()
 
-                    # 3. Passenger count: accept ONLY if deterministic found one OR raw_input explicitly mentions people count
+                    # 3. Passenger count: accept ONLY if deterministic/followup found one OR raw_input explicitly mentions people count
                     llm_pax = llm_slots.get("passenger_count")
                     if det_pax is not None:
                         c["passenger_count"] = det_pax
                     elif isinstance(llm_pax, int) and 1 <= llm_pax <= 20 and re.search(r"[人位]|情侣|夫妻|一家|独自", raw_input):
                         c["passenger_count"] = llm_pax
-                    else:
+                    elif not is_followup:
                         c["passenger_count"] = None
                         c.pop("passengers_redacted", None)
 
-                    # 4. Budget: accept ONLY if explicit_budget was passed OR raw_input actually contains budget expression
+                    # 4. Budget: accept ONLY if explicit_budget was passed, followup inherited it, OR raw_input actually contains budget expression
                     llm_bgt = llm_slots.get("budget_limit_cny")
                     if explicit_budget is not None:
                         c["budget_limit_cny"] = float(explicit_budget)
@@ -1391,7 +1540,7 @@ async def generate_execution_plan(
                             c["budget_limit_cny"] = b_num if b_num > 0 else None
                         except (TypeError, ValueError):
                             c["budget_limit_cny"] = None
-                    else:
+                    elif not is_followup:
                         c["budget_limit_cny"] = None
 
                     # 5. Dates
@@ -1404,7 +1553,9 @@ async def generate_execution_plan(
                     t_mode = llm_slots.get("transport_mode")
                     if t_mode in ("self_drive", "hotel_only", "rail_only", "bundle"):
                         # Never allow LLM to override explicit "自驾" back to "bundle" unless user asked for flights/trains
-                        if c.get("transport_mode") == "self_drive":
+                        if c.get("transport_mode") == "self_drive" and not any(
+                            k in raw_input for k in ("高铁", "动车", "机票", "航班", "改飞")
+                        ):
                             t_mode = "self_drive"
                         c["transport_mode"] = t_mode
 
@@ -1487,13 +1638,20 @@ async def generate_assistant_reply(
     raw_input: str,
     *,
     on_delta: Any | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
+    preferences_prompt: str = "",
 ) -> dict[str, Any]:
-    """Generate a natural Chinese final conclusion via DeepSeek-V4.1-Flash-1214 in Xiaohongshu Diandian AI style (with optional live token streaming)."""
+    """Generate a natural multi-turn Chinese final conclusion via DeepSeek-V4.1-Flash-1214 in Xiaohongshu Diandian AI style (with optional live token streaming)."""
+    history_turns = [
+        {"role": t["role"], "content": t["content"]}
+        for t in (conversation_history or [])
+        if t.get("role") in ("user", "assistant") and (t.get("content") or "").strip()
+    ]
     if runtime_config.effective_planner == "openai_compatible":
         try:
             active_model_label = runtime_config.llm_model_display_name
             system_prompt = (
-                f"你是 Runa（个人生活与出行决策 AI 智能体），当前接入 {active_model_label} 大模型引擎，在微信对话中直接为用户交付能『一键抄作业』的最终结论。\n"
+                f"你是 Runa（个人生活与出行决策 AI 智能体），当前接入 {active_model_label} 大模型引擎，具备多轮上下文记忆与长期偏好记忆，在微信对话中直接为用户交付能『一键抄作业』的最终结论。\n"
                 "【核心回复风格：参考小红书「点点」AI智能体的“活人感经验编排”风格】：\n"
                 "1. 先给『💡 省流结论』：开头1~2句直接给最核心的判断，拒绝套话、公文腔和百科式铺垫；\n"
                 "2. 选酒店/民宿/探店/方案推荐时，必须像替用户刷完几百篇真实住客笔记和评论区排雷的懂行朋友一样，按以下四件套清晰给出：\n"
@@ -1502,18 +1660,23 @@ async def generate_assistant_reply(
                 "   • 🔄 备选/平替方案（具体备选门店 + 什么情况下选它：如首选满房、想离检票口更近或价格更亲民）\n"
                 "   • ⚠️ 避坑提醒（提炼评论区真实高频踩雷点，如楼层朝向、空调热水、船票停车细节）\n"
                 "3. 手机微信友好排版：分段清爽、短句为主、重点突出，一眼能扫完重点。\n"
+                "4. 记忆指令提示：用户发送「新对话 / 清空记忆」可重置当前上下文，发送「记住 ...」或「查看记忆」可管理长期偏好。\n"
                 "【严格对话交付红线】：\n"
+                "- 充分结合前面的多轮对话上下文连贯作答；\n"
                 "- 每一条回复都必须是完整、直接可用的最终结论！严禁要求用户『等待』、『人工审批』、『回复同意/确认锁单』或『前往后台/控制台/网页查看』；\n"
                 "- 严格忠于用户原话，严禁无中生有或脑补用户未提及的预算金额、人数、出发地等假设条件；\n"
                 "- 全程自然中文，严禁出现任何英文大写下划线状态枚举词。"
+                + (f"\n{preferences_prompt}" if preferences_prompt else "")
             )
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": system_prompt},
+                *history_turns,
+                {"role": "user", "content": raw_input},
+            ]
             req_payload = _build_chat_completion_payload(
                 model=runtime_config.llm_model,
                 base_url=runtime_config.llm_base_url,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": raw_input},
-                ],
+                messages=messages,
                 max_tokens=4096,
                 temperature=0.4,
                 structured_json=False,
@@ -1570,6 +1733,7 @@ async def generate_assistant_reply(
                         "provider": "openai_compatible",
                         "model": stream_model,
                         "model_display_name": active_model_label,
+                        "history_messages_used": len(history_turns),
                     }
             else:
                 async with httpx.AsyncClient(timeout=60.0) as client:
@@ -1590,12 +1754,18 @@ async def generate_assistant_reply(
                             "provider": "openai_compatible",
                             "model": data.get("model") or runtime_config.llm_model,
                             "model_display_name": active_model_label,
+                            "history_messages_used": len(history_turns),
                         }
         except Exception as exc:
             logger.warning("LLM assistant call failed (%s); using built-in reply", exc)
 
+    context_hint = (
+        f"（已读取前 {len(history_turns)} 条对话上下文）"
+        if history_turns
+        else ""
+    )
     fallback_reply = (
-        f"您好！我是 Runa 个人智能体助手。针对您的请求「{raw_input[:120]}」：\n"
+        f"您好！我是 Runa 个人智能体助手{context_hint}。针对您的请求「{raw_input[:120]}」：\n"
         "您可以直接告诉我具体的出行路线与住宿需求、需要净读的网页链接、或机票/高铁降价监控阈值，我将在当前微信对话内一步为您输出完整可执行结论。"
     )
     if on_delta is not None:
@@ -1605,4 +1775,5 @@ async def generate_assistant_reply(
         "reply": fallback_reply,
         "provider": "deterministic_smart_fallback",
         "model": "builtin-deterministic",
+        "history_messages_used": len(history_turns),
     }

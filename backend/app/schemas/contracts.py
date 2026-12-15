@@ -99,6 +99,16 @@ class WeComTestPushRequest(BaseModel):
     message: str = "【Runa Personal AI OS】企业微信双向通道联调成功！您可以直接回复自然语言指令开始使用。"
 
 
+class MemorySaveRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    content: str = Field(..., min_length=1, max_length=400)
+    sender_id: str = "wxid_runa_owner_01"
+    conversation_id: str = "conv_wechat_primary"
+    memory_key: str | None = None
+    category: str = "PREFERENCE"
+
+
 class WeChatSendMessageRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 

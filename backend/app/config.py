@@ -75,6 +75,10 @@ class Settings(BaseSettings):
         default="high",
         validation_alias=AliasChoices("DEEPSEEK_REASONING_EFFORT", "LLM_REASONING_EFFORT"),
     )
+    memory_max_history_messages: int = Field(
+        default=16,
+        validation_alias=AliasChoices("MEMORY_MAX_HISTORY_MESSAGES", "LLM_CONTEXT_WINDOW_MESSAGES"),
+    )
 
     # Sentinel Security, Static Hosting & WeChat / OpenClaw Gateway
     default_budget_limit_cny: Decimal = Field(
