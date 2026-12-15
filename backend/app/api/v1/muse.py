@@ -251,7 +251,7 @@ async def generate_editorial_feed_briefing(
             select(Task)
             .where(Task.account_id == current.id)
             .order_by(Task.created_at.desc())
-            .limit(5)
+            .limit(4)
         ).all()
     )
     active_monitors = list(
@@ -259,7 +259,6 @@ async def generate_editorial_feed_briefing(
             select(ScheduledMonitor)
             .where(ScheduledMonitor.status == "ACTIVE")
             .order_by(ScheduledMonitor.updated_at.desc())
-            .limit(5)
         ).all()
     )
     artifacts_count = len(
@@ -292,7 +291,7 @@ async def generate_editorial_feed_briefing(
     if recent_tasks:
         lines.append("")
         lines.append("### 近期推进目标")
-        for t in recent_tasks[:4]:
+        for t in recent_tasks:
             lines.append(f"- **{t.title[:48]}**（{t.status}）")
 
     md_content = "\n".join(lines)

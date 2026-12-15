@@ -215,9 +215,9 @@ export function MuseLeftRail({
           {boundSlots.length > 1 && (
             <div style={{ marginTop: 6 }}>
               <div className="muse-nav-section-row">
-                <span className="muse-nav-section-label">已连微信号 ({boundSlots.length})</span>
+                <span className="muse-nav-section-label">微信通道 ({boundSlots.length})</span>
               </div>
-              {boundSlots.slice(0, 4).map((slot) => (
+              {boundSlots.map((slot) => (
                 <button
                   key={slot.id}
                   type="button"

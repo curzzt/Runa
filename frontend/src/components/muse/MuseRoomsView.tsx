@@ -34,6 +34,11 @@ import type {
   WsEventEnvelope,
 } from '../../types/runa'
 import {
+  deduplicateQuotes,
+  FEED_AUDIT_LOGS_LIMIT,
+  FEED_LIVE_EVENTS_LIMIT,
+} from '../../utils/display'
+import {
   formatCny,
   formatIsoTime,
   platformDisplayName,
@@ -145,6 +150,11 @@ export function MuseRoomsView({
   const [libraryTab, setLibraryTab] = useState<'all' | 'artifacts' | 'quotes' | 'skills' | 'monitors'>('all')
   const [showRawAuditInGoal, setShowRawAuditInGoal] = useState(false)
 
+  const uniqueQuotes = useMemo(
+    () => deduplicateQuotes(quotesBundle.quotes),
+    [quotesBundle.quotes],
+  )
+
   const personalizedIdeas = useMemo(() => {
     const base: Array<{
       tag: string
@@ -227,7 +237,7 @@ export function MuseRoomsView({
                 </span>
               </div>
             ) : (
-              tasks.slice(0, 12).map((t) => {
+              tasks.map((t) => {
                 const isSelected = t.id === (selectedTaskId || activeDetail?.id)
                 const done = t.status === 'SUCCEEDED'
                 const failed = t.status === 'FAILED' || t.status === 'CANCELLED'
@@ -413,7 +423,7 @@ export function MuseRoomsView({
                 [
                   ['all', '全部'],
                   ['artifacts', `交互成果 (${artifacts.length})`],
-                  ['quotes', `比价方案 (${quotesBundle.quotes.length})`],
+                  ['quotes', `比价方案 (${uniqueQuotes.length})`],
                   ['skills', `可复用技能 (${skills.length})`],
                   ['monitors', `定时巡检 (${monitors.length})`],
                 ] as const
@@ -499,22 +509,13 @@ export function MuseRoomsView({
                   <span>{refreshingQuotes ? '抓取核验中...' : '立即复核最新价格'}</span>
                 </button>
               </div>
-              {quotesBundle.quotes.length === 0 ? (
+              {uniqueQuotes.length === 0 ? (
                 <div className="muse-editorial-card" style={{ fontSize: 13, color: 'var(--muse-ink-2)' }}>
                   暂无已抓取的实时报价。回到「主对话」发送比价需求后，真实报价卡片会自动沉淀到这里。
                 </div>
               ) : (
                 <div className="muse-editorial-grid">
-                  {Array.from(
-                    new Map(
-                      quotesBundle.quotes.map((q) => [
-                        `${q.platform}|${q.title}|${q.final_price ?? q.listed_price}`,
-                        q,
-                      ]),
-                    ).values(),
-                  )
-                    .slice(0, 12)
-                    .map((q) => (
+                  {uniqueQuotes.map((q) => (
                     <div
                       key={q.id}
                       className="muse-editorial-card"
@@ -595,47 +596,53 @@ export function MuseRoomsView({
                   <span>新建低价巡检</span>
                 </button>
               </div>
-              <div className="muse-editorial-grid">
-                {monitors.map((mon) => {
-                  const active = mon.status === 'ACTIVE'
-                  const threshold = mon.target_criteria_json?.threshold_cny
-                  return (
-                    <div key={mon.id} className="muse-editorial-card">
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--muse-ink-3)' }}>
-                          <Clock size={12} />
-                          <span className="mono-tabular">{mon.cron_expr}</span>
-                        </span>
-                        <StatusBadge status={mon.status} />
+              {monitors.length === 0 ? (
+                <div className="muse-editorial-card" style={{ fontSize: 13, color: 'var(--muse-ink-2)' }}>
+                  暂无后台定时巡检任务。点击右上角「新建低价巡检」或在「主对话」里让 Runa 帮你盯盘低价。
+                </div>
+              ) : (
+                <div className="muse-editorial-grid">
+                  {monitors.map((mon) => {
+                    const active = mon.status === 'ACTIVE'
+                    const threshold = mon.target_criteria_json?.threshold_cny
+                    return (
+                      <div key={mon.id} className="muse-editorial-card">
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--muse-ink-3)' }}>
+                            <Clock size={12} />
+                            <span className="mono-tabular">{mon.cron_expr}</span>
+                          </span>
+                          <StatusBadge status={mon.status} />
+                        </div>
+                        <strong style={{ fontSize: 14 }}>{purifyDisplayText(mon.name)}</strong>
+                        <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)' }}>
+                          触发阈值：{threshold != null ? formatCny(toNum(threshold)) : '实时监控'}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={busyActionId === `trigger-${mon.id}`}
+                            onClick={() => void onTriggerMonitor(mon)}
+                          >
+                            <Bell size={12} />
+                            <span>立即巡检</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-secondary"
+                            disabled={busyActionId === `toggle-job-${mon.id}`}
+                            onClick={() => void onToggleMonitorStatus(mon)}
+                          >
+                            {active ? <Pause size={12} /> : <Play size={12} />}
+                            <span>{active ? '暂停' : '恢复'}</span>
+                          </button>
+                        </div>
                       </div>
-                      <strong style={{ fontSize: 14 }}>{purifyDisplayText(mon.name)}</strong>
-                      <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)' }}>
-                        触发阈值：{threshold != null ? formatCny(toNum(threshold)) : '实时监控'}
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          disabled={busyActionId === `trigger-${mon.id}`}
-                          onClick={() => void onTriggerMonitor(mon)}
-                        >
-                          <Bell size={12} />
-                          <span>立即巡检</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          disabled={busyActionId === `toggle-job-${mon.id}`}
-                          onClick={() => void onToggleMonitorStatus(mon)}
-                        >
-                          {active ? <Pause size={12} /> : <Play size={12} />}
-                          <span>{active ? '暂停' : '恢复'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+                    )
+                  })}
+                </div>
+              )}
             </section>
           )}
         </div>
@@ -696,6 +703,10 @@ export function MuseRoomsView({
      ROOM: FEED (动态简报 — 个人晨报/实时后台动态流)
      ======================================================================== */
   if (room === 'feed') {
+    const displayedLiveEvents = liveEvents.slice(0, FEED_LIVE_EVENTS_LIMIT)
+    const displayedAuditLogs = auditLogs.slice(0, FEED_AUDIT_LOGS_LIMIT)
+    const displayedFeedCount = displayedLiveEvents.length + displayedAuditLogs.length
+
     return (
       <div className="muse-room-scroll">
         <div className="muse-room-inner">
@@ -733,39 +744,48 @@ export function MuseRoomsView({
             </article>
           )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {liveEvents.slice(0, 12).map((evt, idx) => (
-              <article key={`${evt.event_type}-${idx}`} className="muse-editorial-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span className="muse-nav-badge">{translateEnum(evt.event_type)}</span>
-                  <span style={{ fontSize: 11.5, color: 'var(--muse-ink-3)' }}>
-                    {formatIsoTime(evt.timestamp)}
-                  </span>
-                </div>
-                <div style={{ fontSize: 13.5, color: 'var(--muse-ink)', lineHeight: 1.55 }}>
-                  {evt.task_id ? `关联目标 ${evt.task_id} 已更新状态。` : '后台实时事件已同步至你的工作区。'}
-                </div>
-              </article>
-            ))}
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <strong style={{ fontSize: 15 }}>实时动态与审计流（{displayedFeedCount}）</strong>
+            {displayedFeedCount === 0 ? (
+              <div className="muse-editorial-card" style={{ fontSize: 13, color: 'var(--muse-ink-2)' }}>
+                暂无后台实时动态与审计记录。运行任意比价、巡检或安全扫描后，相关事件会自动记录在这里。
+              </div>
+            ) : (
+              <>
+                {displayedLiveEvents.map((evt, idx) => (
+                  <article key={`${evt.event_type}-${idx}`} className="muse-editorial-card">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <span className="muse-nav-badge">{translateEnum(evt.event_type)}</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--muse-ink-3)' }}>
+                        {formatIsoTime(evt.timestamp)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13.5, color: 'var(--muse-ink)', lineHeight: 1.55 }}>
+                      {evt.task_id ? `关联目标 ${evt.task_id} 已更新状态。` : '后台实时事件已同步至你的工作区。'}
+                    </div>
+                  </article>
+                ))}
 
-            {auditLogs.slice(0, 15).map((log) => (
-              <article key={log.id} className="muse-editorial-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <strong style={{ fontSize: 13.5 }}>{translateEnum(log.event_type)}</strong>
-                    <StatusBadge status={log.decision} />
-                  </div>
-                  <span style={{ fontSize: 11.5, color: 'var(--muse-ink-3)' }}>
-                    {formatIsoTime(log.created_at)}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)' }}>
-                  执行者：{translateEnum(log.actor)}
-                  {log.target_resource ? ` · 目标资源：${log.target_resource}` : ''}
-                </div>
-              </article>
-            ))}
-          </div>
+                {displayedAuditLogs.map((log) => (
+                  <article key={log.id} className="muse-editorial-card">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>{translateEnum(log.event_type)}</strong>
+                        <StatusBadge status={log.decision} />
+                      </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--muse-ink-3)' }}>
+                        {formatIsoTime(log.created_at)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)' }}>
+                      执行者：{translateEnum(log.actor)}
+                      {log.target_resource ? ` · 目标资源：${log.target_resource}` : ''}
+                    </div>
+                  </article>
+                ))}
+              </>
+            )}
+          </section>
         </div>
       </div>
     )

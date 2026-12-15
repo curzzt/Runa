@@ -54,6 +54,11 @@ import type {
   WeChatPairingStatus,
   WsEventEnvelope,
 } from './types/runa'
+import {
+  deduplicateQuotes,
+  FEED_AUDIT_LOGS_LIMIT,
+  FEED_LIVE_EVENTS_LIMIT,
+} from './utils/display'
 import { formatCny, platformDisplayName } from './utils/format'
 import { purifyDisplayText } from './utils/i18n'
 import { INJECTION_PRESETS } from './utils/presets'
@@ -952,6 +957,14 @@ export function App() {
     }
   }
 
+  const uniqueQuotes = useMemo(
+    () => deduplicateQuotes(quotesBundle.quotes),
+    [quotesBundle.quotes],
+  )
+  const visibleFeedCount =
+    Math.min(liveEvents.length, FEED_LIVE_EVENTS_LIMIT) +
+    Math.min(auditLogs.length, FEED_AUDIT_LOGS_LIMIT)
+
   const isWorking = sendingWeChat || tasks.some((t) => ACTIVE_TRANSITIONAL_STATES.has(t.status))
   const wechatConnected = pairing?.pairing_status === 'CONNECTED'
   const statusSubtitle = sendingWeChat
@@ -976,9 +989,9 @@ export function App() {
         boundSlots={boundSlots}
         activeAccount={activeAccount}
         goalsCount={tasks.length}
-        libraryCount={artifacts.length + quotesBundle.quotes.length + skills.length + monitors.length}
+        libraryCount={artifacts.length + uniqueQuotes.length + skills.length + monitors.length}
         pendingApprovalsCount={pendingApprovals.length}
-        feedCount={liveEvents.length}
+        feedCount={visibleFeedCount}
         wechatConnected={wechatConnected}
         onSelectRoom={setActiveRoom}
         onSelectSideChat={setActiveSideChatId}
@@ -1083,7 +1096,7 @@ export function App() {
             messages={messages}
             tasks={tasks}
             selectedTaskDetail={selectedTaskDetail}
-            quotes={quotesBundle.quotes}
+            quotes={uniqueQuotes}
             pendingApprovals={pendingApprovals}
             sending={sendingWeChat}
             streamingReplyText={streamingReplyText}

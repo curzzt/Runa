@@ -22,9 +22,13 @@ async def list_quotes(
     item_type: str | None = Query(default=None),
     platform: str | None = Query(default=None),
     verified_only: bool = Query(default=False),
+    deduplicate: bool | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    should_deduplicate = deduplicate if deduplicate is not None else (task_id is None)
+    scan_limit = min(max(limit * 5, 200), 1000) if should_deduplicate else limit
+
     stmt = select(PriceQuote)
     if task_id:
         stmt = stmt.where(PriceQuote.task_id == task_id)
@@ -35,7 +39,7 @@ async def list_quotes(
     if verified_only:
         stmt = stmt.where(PriceQuote.verification_status == "verified")
 
-    stmt = stmt.order_by(PriceQuote.created_at.desc()).limit(limit)
+    stmt = stmt.order_by(PriceQuote.created_at.desc()).limit(scan_limit)
     rows = list(db.scalars(stmt).all())
 
     uncovered_sources: list[str] = [
@@ -48,7 +52,27 @@ async def list_quotes(
             if isinstance(unc, list) and unc:
                 uncovered_sources = [str(u) for u in unc]
 
-    serialized_all = [serialize_quote(q) for q in rows]
+    serialized_raw = [serialize_quote(q) for q in rows]
+    if should_deduplicate:
+        dedup_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for sq in serialized_raw:
+            price_val = sq.get("final_price")
+            if price_val is None:
+                price_val = sq.get("listed_price")
+            price_key = f"{float(price_val):.2f}" if price_val is not None else ""
+            dkey = (
+                str(sq.get("platform") or "").strip().lower(),
+                str(sq.get("title") or "").strip(),
+                price_key,
+            )
+            existing = dedup_map.get(dkey)
+            if existing is None:
+                dedup_map[dkey] = sq
+            elif not existing.get("is_recommended") and sq.get("is_recommended"):
+                existing["is_recommended"] = True
+        serialized_all = list(dedup_map.values())[:limit]
+    else:
+        serialized_all = serialized_raw[:limit]
 
     # Group by canonical_spec_hash or (item_type, leg, origin, destination)
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)

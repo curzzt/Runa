@@ -63,10 +63,15 @@ async def get_my_account(
 ) -> dict[str, Any]:
     """Return the active signed-in account, bound WeChat/WeCom slots, memory summary, and browser profiles."""
     bindings = _account_bindings(db, current.id)
+    mem_sender_id = (
+        "wxid_runa_owner_01"
+        if current.id == DEFAULT_OWNER_ACCOUNT_ID
+        else current.id
+    )
     mem = get_memory_snapshot(
         db,
         conversation_id=current.default_conversation_id,
-        sender_id=current.id,
+        sender_id=mem_sender_id,
     )
     return {
         "account": serialize_account(current, bindings=bindings),

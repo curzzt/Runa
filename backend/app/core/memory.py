@@ -561,7 +561,7 @@ def execute_memory_command(
     prefs = snap["preferences"]
     if prefs:
         lines.append(f"📌 已保存长期偏好（{len(prefs)} 条）：")
-        for idx, p in enumerate(prefs[:10], start=1):
+        for idx, p in enumerate(prefs, start=1):
             lines.append(f"{idx}. {p['content']}")
     else:
         lines.append("📌 长期偏好：暂无（发「记住 我常住杭州、酒店优先亚朵」即可保存）")

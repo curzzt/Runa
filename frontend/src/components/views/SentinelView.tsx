@@ -140,8 +140,14 @@ export function SentinelView({
           </div>
           <span className="text-meta mono-tabular">
             待审批{' '}
-            {approvals.filter((a) => a.status === 'PENDING').length} 单 / 共{' '}
-            {approvals.length} 单
+            {
+              approvals.filter(
+                (a) =>
+                  a.status === 'PENDING' &&
+                  !computeCountdown(a.expires_at, nowMs).isExpired,
+              ).length
+            }{' '}
+            单 / 共 {approvals.length} 单
           </span>
         </div>
 
