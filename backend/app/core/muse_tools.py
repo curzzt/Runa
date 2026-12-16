@@ -30,6 +30,7 @@ from app.executors.connectors import collect_multi_platform_travel_quotes_async
 from app.executors.live_probe import fetch_external_webpage, probe_destination_weather
 from app.infra.ws_hub import ws_hub
 from app.models.entities import Artifact, ChatMessage, ScheduledMonitor
+from app.schemas.contracts import serialize_monitor
 from app.utils import new_id, now_cst, to_iso8601
 
 logger = logging.getLogger("runa.muse_tools")
@@ -221,29 +222,38 @@ MUSE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "schedule_monitor",
-            "description": "在后台注册一个持续运行的定时低价巡检或周期提醒任务（即使用户关闭页面也会在后台持续运行并在命中时推送通知）。",
+            "description": (
+                "在后台注册两类任务之一：(1) 国内机票/高铁低价与余票自动盯盘（仅当 item_type 为 flight/train 且提供 origin/destination 与 threshold_cny 时）；"
+                "(2) 纯按时间触发的周期提醒（item_type='reminder'，如放号前提醒、周报提醒）。"
+                "注意：本工具无法登录或轮询医院挂号系统、微信小程序等外部受保护平台的实时号源/库存，严禁将其伪装为实时号源监控。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "定时任务名称，例如 '杭州→成都机票低于650元盯盘' 或 '每周五下午提醒整理周报'",
+                        "description": "定时任务名称，例如 '杭州→成都机票低于650元盯盘' 或 '每周五14:55提醒抢杭州三院周末号'",
                     },
                     "cron_expr": {
                         "type": "string",
                         "description": "定时表达式，例如 '0 0/15 * * * ?'（每15分钟）或 '0 0 9 * * ?'（每天9点）",
                         "default": "0 0/30 * * * ?",
                     },
-                    "origin": {"type": "string", "description": "可选出发城市"},
-                    "destination": {"type": "string", "description": "可选目的地城市"},
+                    "origin": {"type": "string", "description": "仅机票/高铁盯盘时填写出发城市"},
+                    "destination": {"type": "string", "description": "仅机票/高铁盯盘时填写目的地城市"},
                     "threshold_cny": {
                         "type": "number",
-                        "description": "可选低价提醒阈值（人民币）",
+                        "description": "仅机票/高铁低价盯盘时填写目标阈值（人民币）；纯提醒任务切勿填写",
                     },
                     "item_type": {
                         "type": "string",
-                        "description": "flight / train / hotel / reminder",
+                        "enum": ["flight", "train", "reminder"],
+                        "description": "flight（机票低价盯盘）/ train（高铁余票盯盘）/ reminder（纯时间提醒）",
                         "default": "reminder",
+                    },
+                    "reminder_note": {
+                        "type": "string",
+                        "description": "仅 reminder 类型使用：到点推送给用户的具体提醒内容与行动指引",
                     },
                 },
                 "required": ["name"],
@@ -783,7 +793,7 @@ def tool_memory_forget(ctx: ToolExecContext, keyword: str) -> dict[str, Any]:
     return {"ok": True, "removed_count": removed, "keyword": keyword}
 
 
-def tool_schedule_monitor(
+async def tool_schedule_monitor(
     ctx: ToolExecContext,
     *,
     name: str,
@@ -792,21 +802,43 @@ def tool_schedule_monitor(
     destination: str | None = None,
     threshold_cny: float | None = None,
     item_type: str = "reminder",
+    reminder_note: str | None = None,
 ) -> dict[str, Any]:
     ts = now_cst()
+    normalized_type = (item_type or "reminder").strip().lower()
+    is_price_watch = (
+        normalized_type in ("flight", "train")
+        and bool((origin or "").strip())
+        and bool((destination or "").strip())
+        and threshold_cny is not None
+    )
+    if is_price_watch:
+        monitor_type = "TICKET_STOCK_WATCH" if normalized_type == "train" else "LOW_PRICE_ALERT"
+        handler = "low_price_ticket_monitor"
+        criteria: dict[str, Any] = {
+            "origin": (origin or "").strip(),
+            "destination": (destination or "").strip(),
+            "threshold_cny": float(threshold_cny),
+            "item_type": normalized_type,
+            "platforms": ["12306"] if normalized_type == "train" else ["ctrip", "fliggy"],
+            "account_id": ctx.account_id,
+        }
+    else:
+        monitor_type = "REMINDER"
+        handler = "scheduled_reminder"
+        criteria = {
+            "item_type": "reminder",
+            "reminder_note": (reminder_note or name or "").strip()[:500],
+            "account_id": ctx.account_id,
+        }
+
     mon = ScheduledMonitor(
         id=new_id("mon"),
-        name=(name or "后台巡检任务").strip()[:255],
-        monitor_type="LOW_PRICE_ALERT" if threshold_cny else "REMINDER",
+        name=(name or "后台定时提醒").strip()[:255],
+        monitor_type=monitor_type,
         cron_expr=(cron_expr or "0 0/30 * * * ?").strip()[:64],
-        xxl_handler="low_price_ticket_monitor",
-        target_criteria_json={
-            "origin": origin,
-            "destination": destination,
-            "threshold_cny": threshold_cny,
-            "item_type": item_type or "reminder",
-            "account_id": ctx.account_id,
-        },
+        xxl_handler=handler,
+        target_criteria_json=criteria,
         notify_channel="WECHAT",
         auto_create_approval=False,
         status="ACTIVE",
@@ -815,9 +847,11 @@ def tool_schedule_monitor(
     )
     ctx.db.add(mon)
     ctx.db.flush()
+    await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(mon))
     return {
         "ok": True,
         "monitor_id": mon.id,
+        "monitor_type": mon.monitor_type,
         "name": mon.name,
         "cron_expr": mon.cron_expr,
         "status": mon.status,
@@ -925,9 +959,9 @@ async def dispatch_muse_tool(
         if tool_name == "memory_forget":
             return tool_memory_forget(ctx, keyword=str(args.get("keyword") or ""))
         if tool_name == "schedule_monitor":
-            return tool_schedule_monitor(
+            return await tool_schedule_monitor(
                 ctx,
-                name=str(args.get("name") or "后台提醒"),
+                name=str(args.get("name") or "后台定时提醒"),
                 cron_expr=str(args.get("cron_expr") or "0 0/30 * * * ?"),
                 origin=args.get("origin"),
                 destination=args.get("destination"),
@@ -937,6 +971,11 @@ async def dispatch_muse_tool(
                     else None
                 ),
                 item_type=str(args.get("item_type") or "reminder"),
+                reminder_note=(
+                    str(args["reminder_note"])
+                    if args.get("reminder_note") is not None
+                    else None
+                ),
             )
         if tool_name == "travel_price_compare":
             return await tool_travel_price_compare(

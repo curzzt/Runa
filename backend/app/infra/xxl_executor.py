@@ -211,6 +211,8 @@ class XXLJobExecutorRuntime:
 
         if handler_name in ("low_price_ticket_monitor", "runaQuoteWatchJobHandler"):
             return await self._handle_low_price_monitor(params)
+        if handler_name == "scheduled_reminder":
+            return await self._handle_scheduled_reminders()
         if handler_name == "expired_approval_recycler":
             return await self._handle_expired_approval_recycler()
         if handler_name == "unknown_outcome_reconciler":
@@ -222,7 +224,11 @@ class XXLJobExecutorRuntime:
         with db_manager.session_scope() as db:
             monitors = list(
                 db.scalars(
-                    select(ScheduledMonitor).where(ScheduledMonitor.status == "ACTIVE")
+                    select(ScheduledMonitor).where(
+                        ScheduledMonitor.status == "ACTIVE",
+                        ScheduledMonitor.monitor_type != "REMINDER",
+                        ScheduledMonitor.xxl_handler != "scheduled_reminder",
+                    )
                 ).all()
             )
             hits = 0
@@ -233,13 +239,34 @@ class XXLJobExecutorRuntime:
                 )
                 if res["alert_triggered"]:
                     hits += 1
+                obs = res["observed_lowest_price_cny"]
+                obs_label = f"¥{obs}" if obs is not None else "暂无公开报价"
                 details.append(
-                    f"{mon.name}: ¥{res['observed_lowest_price_cny']} ({'命中预警' if res['alert_triggered'] else '未达阈值'})"
+                    f"{mon.name}: {obs_label} ({'命中预警' if res['alert_triggered'] else '未达阈值'})"
                 )
             return (
-                f"[low_price_ticket_monitor] 扫描 {len(monitors)} 个活跃监控项，命中提醒 {hits} 项。"
+                f"[low_price_ticket_monitor] 扫描 {len(monitors)} 个活跃低价/余票监控项，命中提醒 {hits} 项。"
                 + (" | " + "；".join(details) if details else "")
             )
+
+    async def _handle_scheduled_reminders(self) -> str:
+        with db_manager.session_scope() as db:
+            reminders = list(
+                db.scalars(
+                    select(ScheduledMonitor).where(
+                        ScheduledMonitor.status == "ACTIVE",
+                        ScheduledMonitor.monitor_type == "REMINDER",
+                    )
+                ).all()
+            )
+            sent = 0
+            for mon in reminders:
+                res = await execute_monitor_probe(
+                    db, monitor=mon, trigger_flash_drop=False
+                )
+                if res["alert_triggered"]:
+                    sent += 1
+            return f"[scheduled_reminder] 执行 {len(reminders)} 个活跃定时提醒，已推送 {sent} 条。"
 
     async def _handle_expired_approval_recycler(self) -> str:
         ts = now_cst()

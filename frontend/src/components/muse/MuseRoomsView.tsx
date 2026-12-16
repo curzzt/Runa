@@ -604,7 +604,9 @@ export function MuseRoomsView({
                 <div className="muse-editorial-grid">
                   {monitors.map((mon) => {
                     const active = mon.status === 'ACTIVE'
-                    const threshold = mon.target_criteria_json?.threshold_cny
+                    const criteria = mon.target_criteria_json ?? {}
+                    const isReminder = mon.monitor_type === 'REMINDER' || criteria.item_type === 'reminder'
+                    const threshold = criteria.threshold_cny
                     return (
                       <div key={mon.id} className="muse-editorial-card">
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -616,7 +618,9 @@ export function MuseRoomsView({
                         </div>
                         <strong style={{ fontSize: 14 }}>{purifyDisplayText(mon.name)}</strong>
                         <div style={{ fontSize: 12.5, color: 'var(--muse-ink-2)' }}>
-                          触发阈值：{threshold != null ? formatCny(toNum(threshold)) : '实时监控'}
+                          {isReminder
+                            ? '任务类型：定时提醒'
+                            : `触发阈值：${threshold != null ? formatCny(toNum(threshold)) : '实时监控'}`}
                         </div>
                         <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
                           <button

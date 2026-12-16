@@ -200,7 +200,9 @@ export function SkillsView({
               ) : (
                 monitors.map((job) => {
                   const criteria = job.target_criteria_json ?? {}
-                  const threshold = criteria.threshold_cny ?? 650
+                  const isReminder =
+                    job.monitor_type === 'REMINDER' || criteria.item_type === 'reminder'
+                  const threshold = criteria.threshold_cny
                   const isPaused = job.status.toUpperCase() === 'PAUSED'
                   const busyTrigger = busyActionId === `trigger-${job.id}`
                   const busyToggle = busyActionId === `toggle-job-${job.id}`
@@ -229,16 +231,26 @@ export function SkillsView({
                       </td>
 
                       <td className="col-num mono-tabular">
-                        低于 {formatCny(threshold)}
+                        {isReminder
+                          ? '定时提醒'
+                          : threshold != null
+                            ? `低于 ${formatCny(threshold)}`
+                            : '—'}
                       </td>
 
                       <td>
                         <div className="mono-tabular" style={{ fontSize: 12.5 }}>
-                          观测最低价：{' '}
-                          <strong className="ink-jade">
-                            {formatCny(job.last_observed_price_cny)}
-                          </strong>{' '}
-                          （累计 {job.run_count ?? 0} 次）
+                          {isReminder ? (
+                            <>已提醒 {job.run_count ?? 0} 次</>
+                          ) : (
+                            <>
+                              观测最低价：{' '}
+                              <strong className="ink-jade">
+                                {formatCny(job.last_observed_price_cny)}
+                              </strong>{' '}
+                              （累计 {job.run_count ?? 0} 次）
+                            </>
+                          )}
                         </div>
                         <div className="text-meta mono-tabular">
                           上次触发：{formatIsoTime(job.last_run_at)}

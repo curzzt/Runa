@@ -49,45 +49,55 @@ async def create_monitor(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     criteria = dict(req.target_criteria_json or {})
-    origin = req.origin or criteria.get("origin") or "杭州"
-    destination = req.destination or criteria.get("destination") or "成都"
-    item_type = criteria.get("item_type") or req.item_type or "flight"
-    threshold = (
-        req.threshold_cny
-        if req.threshold_cny is not None
-        else float(criteria.get("threshold_cny", 650.0))
-    )
-    platforms = (
-        req.platforms
-        or criteria.get("platforms")
-        or (["12306"] if item_type == "train" else ["ctrip", "fliggy"])
-    )
+    monitor_type = (req.monitor_type or "LOW_PRICE_ALERT").strip().upper()
+    item_type = str(criteria.get("item_type") or req.item_type or ("reminder" if monitor_type == "REMINDER" else "flight"))
+    is_reminder = monitor_type == "REMINDER" or item_type.lower() == "reminder"
 
-    criteria.update(
-        {
-            "origin": origin,
-            "destination": destination,
-            "item_type": item_type,
-            "threshold_cny": threshold,
-            "passenger_count": int(criteria.get("passenger_count", req.passenger_count)),
-            "platforms": platforms,
-        }
-    )
+    if is_reminder:
+        monitor_type = "REMINDER"
+        criteria["item_type"] = "reminder"
+        criteria.pop("threshold_cny", None)
+        name = req.name or "后台定时提醒"
+        handler = "scheduled_reminder"
+    else:
+        origin = req.origin or criteria.get("origin") or "杭州"
+        destination = req.destination or criteria.get("destination") or "成都"
+        threshold = (
+            req.threshold_cny
+            if req.threshold_cny is not None
+            else float(criteria.get("threshold_cny", 650.0))
+        )
+        platforms = (
+            req.platforms
+            or criteria.get("platforms")
+            or (["12306"] if item_type == "train" else ["ctrip", "fliggy"])
+        )
+        criteria.update(
+            {
+                "origin": origin,
+                "destination": destination,
+                "item_type": item_type,
+                "threshold_cny": threshold,
+                "passenger_count": int(criteria.get("passenger_count", req.passenger_count)),
+                "platforms": platforms,
+            }
+        )
+        name = (
+            req.name
+            or f"{origin}->{destination} {'高铁余票' if item_type == 'train' else '单程机票'} < ¥{threshold:.0f} 定时降价巡检"
+        )
+        handler = "low_price_ticket_monitor"
 
-    name = (
-        req.name
-        or f"{origin}->{destination} {'高铁余票' if item_type == 'train' else '单程机票'} < ¥{threshold:.0f} 定时降价巡检"
-    )
     cron_expr = _enforce_compliant_cron(req.cron_expr)
     ts = now_cst()
 
     mon = ScheduledMonitor(
         id=new_id("mon"),
         name=name,
-        monitor_type=req.monitor_type,
+        monitor_type=monitor_type,
         cron_expr=cron_expr,
         xxl_job_id=1,
-        xxl_handler="low_price_ticket_monitor",
+        xxl_handler=handler,
         target_criteria_json=criteria,
         notify_channel=req.notify_channel,
         auto_create_approval=req.auto_create_approval,

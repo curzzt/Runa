@@ -2640,14 +2640,64 @@ async def execute_monitor_probe(
     monitor: ScheduledMonitor,
     trigger_flash_drop: bool = True,
 ) -> dict[str, Any]:
-    """Execute real-time quote check for a ScheduledMonitor and notify WeChat when threshold hit."""
+    """Execute real-time quote check (or deliver scheduled reminder) for a ScheduledMonitor."""
     criteria = monitor.target_criteria_json or {}
-    origin = str(criteria.get("origin", "杭州"))
-    destination = str(criteria.get("destination", "成都"))
-    depart_date_str = str(criteria.get("depart_date", "2026-12-18"))
-    item_type = str(criteria.get("item_type", "flight"))
-    threshold = Decimal(str(criteria.get("threshold_cny", 650.0))).quantize(Decimal("0.01"))
-    pax = int(criteria.get("passenger_count", 1))
+    item_type = str(criteria.get("item_type") or ("reminder" if monitor.monitor_type == "REMINDER" else "flight"))
+    raw_threshold = criteria.get("threshold_cny")
+    is_reminder = (
+        monitor.monitor_type == "REMINDER"
+        or monitor.xxl_handler == "scheduled_reminder"
+        or item_type == "reminder"
+        or raw_threshold is None
+    )
+    if is_reminder:
+        ts = now_cst()
+        reminder_note = str(criteria.get("reminder_note") or monitor.name or "定时提醒").strip()
+        monitor.last_run_at = ts
+        monitor.run_count = (monitor.run_count or 0) + 1
+        monitor.updated_at = ts
+        alert_msg = await _emit_wechat_message(
+            db,
+            msg_type="ALERT_CARD",
+            content=f"【定时提醒】{monitor.name}\n{reminder_note}",
+            card_payload={
+                "alert_type": "SCHEDULED_REMINDER",
+                "severity": "INFO",
+                "monitor_id": monitor.id,
+                "monitor_name": monitor.name,
+                "item_type": "reminder",
+                "reminder_note": reminder_note,
+                "observed_at": to_iso8601(ts),
+            },
+        )
+        monitor.last_result_json = {
+            "quote_id": None,
+            "platform": None,
+            "observed_price_cny": None,
+            "threshold_cny": None,
+            "alert_triggered": True,
+            "notified_wechat_msg_id": alert_msg.id,
+            "triggered_at": to_iso8601(ts),
+            "note": f"已按计划推送定时提醒：{reminder_note[:120]}",
+        }
+        db.commit()
+        await ws_hub.broadcast("MONITOR_TRIGGERED", serialize_monitor(monitor))
+        return {
+            "monitor_id": monitor.id,
+            "triggered_at": to_iso8601(ts),
+            "observed_lowest_price_cny": None,
+            "threshold_cny": None,
+            "alert_triggered": True,
+            "notified_wechat_msg_id": alert_msg.id,
+            "quote_id": None,
+            "monitor": serialize_monitor(monitor),
+        }
+
+    origin = str(criteria.get("origin") or "杭州")
+    destination = str(criteria.get("destination") or "成都")
+    depart_date_str = str(criteria.get("depart_date") or "2026-12-18")
+    threshold = Decimal(str(raw_threshold)).quantize(Decimal("0.01"))
+    pax = int(criteria.get("passenger_count") or 1)
     platforms = list(criteria.get("platforms") or ["ctrip", "fliggy"])
 
     previous_price = monitor.last_observed_price_cny

@@ -695,11 +695,31 @@ def _deterministic_extract_and_plan(
             ],
         }
 
-    # 2. Scenario 3: Scheduled Low-Price / Ticket Monitor
+    city_alt = "|".join(re.escape(c) for c in KNOWN_CITIES)
+
+    # 2. Scenario 3: Scheduled Low-Price / Ticket Monitor (strictly flight/train ticket domain)
     is_monitor_kw = any(
-        kw in text for kw in ("监控", "巡检", "盯一下", "定时查", "降价提醒")
+        kw in text for kw in ("监控", "巡检", "盯一下", "盯盘", "定时查", "降价提醒")
     )
-    if scen in ("price_monitor", "scheduled_monitor", "ticket_monitor", "scenario_3") or is_monitor_kw:
+    is_ticket_monitor_domain = any(
+        kw in text
+        for kw in (
+            "机票",
+            "航班",
+            "特价票",
+            "低价票",
+            "高铁",
+            "动车",
+            "动卧",
+            "12306",
+            "火车票",
+            "车票",
+            "余票",
+        )
+    ) or bool(re.search(rf"({city_alt})\s*飞\s*({city_alt})", text))
+    if scen in ("price_monitor", "scheduled_monitor", "ticket_monitor", "scenario_3") or (
+        is_monitor_kw and is_ticket_monitor_domain
+    ):
         origin_opt, dest_opt = _extract_cities(text)
         origin = origin_opt or "出发地待定"
         destination = dest_opt or "目的地待定"
@@ -811,7 +831,30 @@ def _deterministic_extract_and_plan(
             "登录态",
         )
     )
-    city_alt = "|".join(re.escape(c) for c in KNOWN_CITIES)
+    is_non_travel_domain = any(
+        kw in text
+        for kw in (
+            "医院",
+            "门诊",
+            "挂号",
+            "号源",
+            "医师",
+            "医生",
+            "科室",
+            "诊所",
+            "看病",
+            "就诊",
+            "体检",
+            "股价",
+            "股票",
+            "基金",
+            "演唱会",
+            "社保",
+            "公积金",
+            "快递",
+            "物流",
+        )
+    )
     has_directional_route = bool(
         re.search(
             rf"(?:从|去|飞|前往|到)\s*({city_alt})|({city_alt})\s*(?:出发|飞|去|到|前往|->|↔|至)\s*({city_alt})",
@@ -850,7 +893,7 @@ def _deterministic_extract_and_plan(
             or (
                 explicit_budget is None
                 and not is_travel_kw
-                and not has_directional_route
+                and (not has_directional_route or is_non_travel_domain)
             )
         )
     ):
